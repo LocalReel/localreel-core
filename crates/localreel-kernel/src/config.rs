@@ -476,6 +476,12 @@ impl Config {
         if let Some(value) = file.server.require_sign_in {
             self.auth.require_sign_in = value;
         }
+        // LAN access always implies a session, whatever the file says. The
+        // console writes both keys together; this is the backstop for a file
+        // that was edited by hand.
+        if self.allow_remote {
+            self.auth.require_sign_in = true;
+        }
         if !file.server.allowed_origins.is_empty() {
             self.allowed_origins = file.server.allowed_origins;
         }
@@ -1339,13 +1345,21 @@ fn env_bool(key: &str) -> Result<Option<bool>> {
     }
 }
 
-/// Write `[server] allow_remote` into an existing configuration file.
+/// Turn LAN access on or off in an existing configuration file.
+///
+/// Three keys move together, because any one of them alone leaves the feature
+/// broken or unsafe:
+///
+/// * `allow_remote` lets the request guard accept a non-loopback `Host`;
+/// * `host` is what the listener actually binds — left at `127.0.0.1`, a phone
+///   gets a connection refused however the guard is configured;
+/// * `require_sign_in` keeps the library and the console off the network: with
+///   LAN access on and no session, anybody on the Wi-Fi is an administrator.
 ///
 /// Edits the document rather than re-serialising the parsed config, so comments
-/// and the order a person chose survive. A missing section or key is added. The
-/// caller is responsible for telling the user a restart is required: nothing
-/// here rebinds a listener.
-pub fn set_allow_remote(path: &Path, value: bool) -> Result<()> {
+/// and the order a person chose survive. The caller is responsible for telling
+/// the user a restart is required: nothing here rebinds a listener.
+pub fn set_remote_access(path: &Path, enabled: bool) -> Result<()> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| KernelError::Config(format!("cannot read {}: {error}", path.display())))?;
     let mut document = text.parse::<toml_edit::DocumentMut>().map_err(|error| {
@@ -1354,14 +1368,21 @@ pub fn set_allow_remote(path: &Path, value: bool) -> Result<()> {
     if !document.contains_key("server") {
         document.insert("server", toml_edit::Item::Table(toml_edit::Table::new()));
     }
-    document["server"]["allow_remote"] = toml_edit::value(value);
+    if enabled {
+        document["server"]["host"] = toml_edit::value("0.0.0.0");
+        document["server"]["allow_remote"] = toml_edit::value(true);
+        document["server"]["require_sign_in"] = toml_edit::value(true);
+    } else {
+        document["server"]["host"] = toml_edit::value("127.0.0.1");
+        document["server"]["allow_remote"] = toml_edit::value(false);
+    }
     std::fs::write(path, document.to_string())?;
     Ok(())
 }
 
 /// Write `[server] require_sign_in` into an existing configuration file.
 ///
-/// Same contract as [`set_allow_remote`]: the document is edited in place so
+/// Same contract as [`set_remote_access`]: the document is edited in place so
 /// comments survive, and the caller owns the "restart required" message.
 pub fn set_require_sign_in(path: &Path, value: bool) -> Result<()> {
     let text = std::fs::read_to_string(path)
@@ -1382,7 +1403,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writes_allow_remote_and_keeps_the_rest_of_the_file() {
+    fn enabling_lan_moves_the_listener_and_requires_sign_in() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("localreel.toml");
         std::fs::write(
@@ -1391,18 +1412,24 @@ mod tests {
         )
         .unwrap();
 
-        set_allow_remote(&path, true).unwrap();
+        set_remote_access(&path, true).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# kept on purpose"), "comments must survive");
         assert!(text.contains("port = 3101"));
         let parsed: toml::Value = toml::from_str(&text).unwrap();
+        // All three together: the guard, the socket, and who may talk to it.
         assert_eq!(parsed["server"]["allow_remote"].as_bool(), Some(true));
+        assert_eq!(parsed["server"]["host"].as_str(), Some("0.0.0.0"));
+        assert_eq!(parsed["server"]["require_sign_in"].as_bool(), Some(true));
         assert_eq!(parsed["scan"]["watch"].as_bool(), Some(true));
 
-        // Setting it back to false replaces the value instead of adding a key.
-        set_allow_remote(&path, false).unwrap();
+        // Turning it off puts the listener back on loopback and leaves the
+        // sign-in choice to whoever wants it off.
+        set_remote_access(&path, false).unwrap();
         let parsed: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["server"]["allow_remote"].as_bool(), Some(false));
+        assert_eq!(parsed["server"]["host"].as_str(), Some("127.0.0.1"));
+        assert_eq!(parsed["server"]["require_sign_in"].as_bool(), Some(true));
     }
 
     #[test]
@@ -1410,10 +1437,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("localreel.toml");
         std::fs::write(&path, "[scan]\nwatch = true\n").unwrap();
-        set_allow_remote(&path, true).unwrap();
+        set_remote_access(&path, true).unwrap();
         let parsed: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed["server"]["allow_remote"].as_bool(), Some(true));
+        assert_eq!(parsed["server"]["host"].as_str(), Some("0.0.0.0"));
         assert_eq!(parsed["scan"]["watch"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn a_file_that_enables_lan_but_not_sign_in_loads_as_requiring_it() {
+        // Loading is the backstop: a hand-edited file cannot open the library to
+        // the network without a session.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("localreel.toml");
+        std::fs::write(
+            &path,
+            "[server]\nallow_remote = true\nrequire_sign_in = false\n",
+        )
+        .unwrap();
+        let file: ConfigFile = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut config = Config::default();
+        config.apply_file(file).unwrap();
+        assert!(config.allow_remote);
+        assert!(
+            config.auth.require_sign_in,
+            "LAN access must imply sign-in, whatever the file says"
+        );
     }
 
     #[test]

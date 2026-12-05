@@ -574,18 +574,8 @@ async fn patch_admin_config(
             "nothing to change",
         ));
     }
-    // Turning LAN access on moves the listener beyond loopback, so the library
-    // and the console must not be open to the network: sign-in follows it on.
-    if body.allow_remote == Some(true) && !state.config.auth.require_sign_in {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "sign_in_required",
-            "enable sign-in before opening the server to the local network",
-        ));
-    }
-    if let Some(allow_remote) = body.allow_remote {
-        localreel_kernel::config::set_allow_remote(&path, allow_remote)?;
-    }
+    // Withdrawing the session requirement while the port is open to the
+    // network would make every device on it an administrator.
     if body.require_sign_in == Some(false) && state.config.allow_remote {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -593,12 +583,33 @@ async fn patch_admin_config(
             "sign-in cannot be turned off while the server accepts LAN requests",
         ));
     }
+    // Turning LAN access on moves the listener beyond loopback and opens the
+    // library to the network, so the writer moves the host and turns sign-in on
+    // in the same edit: asking the operator to set that up in a second step
+    // produced a card that failed to save for a reason it never showed.
+    if let Some(allow_remote) = body.allow_remote {
+        localreel_kernel::config::set_remote_access(&path, allow_remote)?;
+    }
     if let Some(require_sign_in) = body.require_sign_in {
         localreel_kernel::config::set_require_sign_in(&path, require_sign_in)?;
     }
+    // What the file now says, which is not always what was asked for.
+    let sign_in_written = if body.allow_remote == Some(true) {
+        true
+    } else {
+        body.require_sign_in
+            .unwrap_or(state.config.auth.require_sign_in)
+    };
     for (action, value) in [
         ("config.allow_remote", body.allow_remote),
-        ("config.require_sign_in", body.require_sign_in),
+        (
+            "config.require_sign_in",
+            body.require_sign_in.or(if body.allow_remote == Some(true) {
+                Some(true)
+            } else {
+                None
+            }),
+        ),
     ] {
         if let Some(value) = value {
             let _ = state.media.record_admin(
@@ -613,7 +624,7 @@ async fn patch_admin_config(
     }
     Ok(Json(serde_json::json!({
         "allow_remote": body.allow_remote,
-        "require_sign_in": body.require_sign_in,
+        "require_sign_in": sign_in_written,
         "restart_required": true,
         "config_file": path.to_string_lossy(),
     })))
@@ -5993,9 +6004,12 @@ mod tests {
     }
 
     /// The two switches are not independent: LAN access without a session would
-    /// hand the library and the console to anyone on the network.
+    /// hand the library and the console to anyone on the network, so one
+    /// request has to do all three things: move the listener, open the guard and
+    /// require a session. Asking for the third separately produced a card that
+    /// failed to save and never said why.
     #[tokio::test]
-    async fn opening_the_lan_requires_sign_in_first() {
+    async fn allowing_other_devices_moves_the_listener_and_turns_on_sign_in() {
         let dir = tempfile::tempdir().unwrap();
         let config_file = dir.path().join("localreel.toml");
         std::fs::write(&config_file, "[server]\nport = 3001\n").unwrap();
@@ -6018,10 +6032,56 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        // Nothing was written: the file still says nothing about LAN access.
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["require_sign_in"], true, "the answer must say so");
+        assert_eq!(json["restart_required"], true);
+
         let text = std::fs::read_to_string(&config_file).unwrap();
-        assert!(!text.contains("allow_remote = true"), "{text}");
+        assert!(text.contains("allow_remote = true"), "{text}");
+        assert!(
+            text.contains("host = \"0.0.0.0\""),
+            "the listener must move: {text}"
+        );
+        assert!(text.contains("require_sign_in = true"), "{text}");
+        // Everything else in the file survives.
+        assert!(text.contains("port = 3001"), "{text}");
+    }
+
+    /// The opposite direction stays refused: with the port open, dropping the
+    /// session requirement would make every device an administrator.
+    #[tokio::test]
+    async fn sign_in_cannot_be_dropped_while_the_lan_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("localreel.toml");
+        std::fs::write(&config_file, "[server]\nport = 3001\nallow_remote = true\n").unwrap();
+        let (state, session, csrf) = signed_in(dir.path());
+        let mut state = state;
+        {
+            let mutated = Arc::get_mut(&mut state).expect("a fresh state has no other owners");
+            mutated.config.config_path = Some(config_file.clone());
+            mutated.config.allow_remote = true;
+        }
+        let app = router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/admin/config")
+                    .header("host", "127.0.0.1:3001")
+                    .header("cookie", format!("localreel_session={session}"))
+                    .header(crate::auth::CSRF_HEADER, &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"require_sign_in":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
