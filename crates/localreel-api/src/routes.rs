@@ -2134,6 +2134,15 @@ async fn admin_health(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let database = state.db.health_check().is_ok();
+    // "ok" is about the whole install, not just the database: without ffprobe
+    // nothing can be scanned, and the console used to call that healthy next to
+    // a red "FFMPEG missing" tile. A probe-only install is a supported
+    // configuration, so it stays ok and warns on its own tile.
+    let ffmpeg_missing = matches!(
+        state.ffmpeg_capability,
+        localreel_kernel::media_ops::FfmpegCapability::Missing
+    );
+    let healthy = database && !ffmpeg_missing;
     let media_count = state.media.media_count().unwrap_or(0);
     let recent_jobs = state.jobs.list_recent(20)?;
     let queued_transcodes = state
@@ -2142,7 +2151,7 @@ async fn admin_health(
         .unwrap_or(0);
     Ok(Json(serde_json::json!({
         "name": "LocalReel",
-        "status": if database { "ok" } else { "degraded" },
+        "status": if healthy { "ok" } else { "degraded" },
         "version": localreel_kernel::VERSION,
         "mode": state.config.mode.as_str(),
         "database": database,
