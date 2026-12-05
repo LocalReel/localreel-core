@@ -111,8 +111,28 @@ enum Command {
     },
 }
 
+/// A closed stdout is not an error worth a panic.
+///
+/// Rust ignores `SIGPIPE`, so `localreel doctor | head` (or any pipe that closes
+/// early) turns the next `println!` into a panic with exit code 101 — a
+/// backtrace where the user expected output. Restoring the default disposition
+/// makes the write fail quietly and the process end, which is what every other
+/// command-line tool does.
+#[cfg(unix)]
+fn tolerate_closed_stdout() {
+    // SAFETY: setting a disposition for this signal is safe before any threads
+    // are started, which is where `main` calls this.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn tolerate_closed_stdout() {}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tolerate_closed_stdout();
     let cli = Cli::parse();
     let explicit = match cli.mode.as_deref() {
         Some(raw) => Some(raw.parse::<RunMode>()?),

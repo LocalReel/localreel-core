@@ -36,3 +36,8 @@ winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+# Only used to restore the default SIGPIPE disposition, so that a closed stdout
+# (`localreel doctor | head`) ends the process instead of panicking.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
