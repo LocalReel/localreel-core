@@ -38,8 +38,36 @@ fn main() {
         return;
     }
 
-    // Desktop persona, tray, browser. The server hides nothing here because it
-    // has no console to hide.
+    // The desktop window is an optional feature of the installation, so the
+    // launcher decides the shape at run time: when the shell is installed next
+    // to us, a click opens the window (which starts and stops its own server);
+    // otherwise the click is the server edition, tray icon plus browser.
+    //
+    // `--no-open` is what the login entry passes: a login must never put a
+    // window on screen, so it always takes the tray path.
+    let forwarded: Vec<String> = std::env::args().skip(1).collect();
+    let wants_window = !forwarded.iter().any(|arg| arg == "--no-open");
+    if wants_window {
+        if let Some(shell) = exe
+            .parent()
+            .map(|dir| dir.join("desktop").join("LocalReel.exe"))
+            .filter(|path| path.is_file())
+        {
+            let mut child = Command::new(&shell);
+            child
+                .creation_flags(CREATE_NEW_PROCESS_GROUP)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Err(error) = child.spawn() {
+                message(&format!("LocalReel could not open its window:\n\n{error}"));
+            }
+            return;
+        }
+    }
+
+    // Server edition: desktop persona, tray, browser. The server hides nothing
+    // here because it has no console to hide.
     //
     // Extra flags are forwarded: the login entry passes `--no-open` so a login
     // leaves the browser alone, and a shortcut can ask for whatever the server
@@ -50,7 +78,7 @@ fn main() {
         .arg("--mode")
         .arg("desktop")
         .arg("--tray")
-        .args(std::env::args().skip(1))
+        .args(&forwarded)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
