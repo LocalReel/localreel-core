@@ -6,8 +6,7 @@ use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
 use localreel_kernel::jobs::{JobContext, JobHandler, JobOutcome, JobRegistry};
 use localreel_kernel::media_ops::{
-    is_hardware_failure, HlsRequest, HwAccel, MediaInput, MediaOps, TranscodeOptions,
-    TranscodeRequest,
+    HlsRequest, HwAccel, MediaInput, MediaOps, TranscodeOptions, TranscodeRequest,
 };
 use localreel_kernel::storage::MediaUri;
 use serde::{Deserialize, Serialize};
@@ -590,7 +589,16 @@ impl JobHandler for TranscodeHandler {
             progress_reporter(context),
         ) {
             Ok(()) => {}
-            Err(error) if hwaccel != HwAccel::None && is_hardware_failure(&error.to_string()) => {
+            // Any failure of a hardware encode is worth one CPU attempt. The
+            // marker list below catches "no capable devices" and friends, but a
+            // driver that fails to initialise, a GPU owned by another process or
+            // an unsupported resolution produce ordinary ffmpeg errors, and
+            // matching on wording meant those files simply never played.
+            Err(error)
+                if hwaccel != HwAccel::None
+                    && !matches!(error, KernelError::NotFound(_))
+                    && !context.is_cancelled() =>
+            {
                 // The encoder exists but this machine cannot run it (no device,
                 // no driver, a container without /dev/dri). One CPU retry turns
                 // a hard failure into a slower success.

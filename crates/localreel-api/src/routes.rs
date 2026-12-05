@@ -3079,11 +3079,23 @@ struct PlaybackQuery {
     /// Requested audio track id. Choosing anything but the default track forces
     /// a remux/transcode, because a browser cannot switch embedded tracks.
     audio: Option<i64>,
+    /// Try again after a failure this media already recorded.
+    ///
+    /// A failed encode is remembered so that polling a broken file does not
+    /// queue the same work forever. The player's "try again" button is the one
+    /// caller that must be able to say "I know, run it anyway": without it the
+    /// only way past a transient failure (a busy GPU, a driver that came back)
+    /// was to rescan the file.
+    retry: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
 struct PlaybackResponse {
     mode: &'static str,
+    /// Machine-readable reason for `mode: "failed"`, so the console can say it
+    /// in the reader's language instead of repeating this server's English.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3172,6 +3184,7 @@ async fn prepare_playback(
             StatusCode::NOT_FOUND,
             Json(PlaybackResponse {
                 mode: "failed",
+                code: Some("media_missing"),
                 url: None,
                 job_id: None,
                 message: Some("media file is missing".into()),
@@ -3181,7 +3194,7 @@ async fn prepare_playback(
     }
 
     if query.format.as_deref() == Some("hls") {
-        return prepare_hls_playback(state, &media);
+        return prepare_hls_playback(state, &media, query.retry == Some(true));
     }
 
     // Resolve the requested audio track before deciding how to play: choosing a
@@ -3208,6 +3221,7 @@ async fn prepare_playback(
     if is_hls(&media) && !switching_audio {
         return Ok(Json(PlaybackResponse {
             mode: "direct",
+            code: None,
             url: Some(media.uri),
             job_id: None,
             message: None,
@@ -3218,6 +3232,7 @@ async fn prepare_playback(
     if direct_play_supported(&media) && !switching_audio {
         return Ok(Json(PlaybackResponse {
             mode: "direct",
+            code: None,
             url: Some(format!("/api/v1/media/{}/stream", media.id)),
             job_id: None,
             message: None,
@@ -3242,6 +3257,7 @@ async fn prepare_playback(
             }
             return Ok(Json(PlaybackResponse {
                 mode: "ready",
+                code: None,
                 url: Some(format!("/transcodes/{}", variant.path)),
                 job_id: None,
                 message: None,
@@ -3257,14 +3273,17 @@ async fn prepare_playback(
     })
     .to_string();
     let transcode_key = playback_job_key("transcode", &media, &variant_key);
-    if let Some(reason) = failed_attempt(&state, "transcode", &transcode_key, &media)? {
-        return Ok(Json(PlaybackResponse {
-            mode: "failed",
-            url: None,
-            job_id: None,
-            message: Some(reason),
-        })
-        .into_response());
+    if query.retry != Some(true) {
+        if let Some(reason) = failed_attempt(&state, "transcode", &transcode_key, &media)? {
+            return Ok(Json(PlaybackResponse {
+                mode: "failed",
+                code: Some("prepare_failed"),
+                url: None,
+                job_id: None,
+                message: Some(reason),
+            })
+            .into_response());
+        }
     }
     // Starting an encode on a machine that is out of memory only makes it
     // slower: say so instead of piling another ffmpeg onto the box.
@@ -3283,6 +3302,7 @@ async fn prepare_playback(
         StatusCode::ACCEPTED,
         Json(PlaybackResponse {
             mode: "preparing",
+            code: None,
             url: None,
             job_id: Some(job_id),
             message: Some("transcode started".into()),
@@ -3294,6 +3314,7 @@ async fn prepare_playback(
 fn prepare_hls_playback(
     state: Arc<AppState>,
     media: &localreel_media::Media,
+    retry: bool,
 ) -> Result<Response, ApiError> {
     if let Some(variant) = state.media.find_variant(media.id, "hls", "default")? {
         let path = state.config.media.hls_dir.join(&variant.path);
@@ -3301,6 +3322,7 @@ fn prepare_hls_playback(
             state.media.touch_hls_variant(media.id)?;
             return Ok(Json(PlaybackResponse {
                 mode: "ready",
+                code: None,
                 url: Some(format!("/hls/{}", variant.path)),
                 job_id: None,
                 message: None,
@@ -3310,14 +3332,17 @@ fn prepare_hls_playback(
     }
 
     let hls_key = playback_job_key("hls", media, "default");
-    if let Some(reason) = failed_attempt(&state, "hls_package", &hls_key, media)? {
-        return Ok(Json(PlaybackResponse {
-            mode: "failed",
-            url: None,
-            job_id: None,
-            message: Some(reason),
-        })
-        .into_response());
+    if !retry {
+        if let Some(reason) = failed_attempt(&state, "hls_package", &hls_key, media)? {
+            return Ok(Json(PlaybackResponse {
+                mode: "failed",
+                code: Some("prepare_failed"),
+                url: None,
+                job_id: None,
+                message: Some(reason),
+            })
+            .into_response());
+        }
     }
     let payload = serde_json::json!({ "media_id": media.id }).to_string();
     if localreel_media::memory_pressure() {
@@ -3337,6 +3362,7 @@ fn prepare_hls_playback(
         StatusCode::ACCEPTED,
         Json(PlaybackResponse {
             mode: "preparing",
+            code: None,
             url: None,
             job_id: Some(job_id),
             message: Some("hls packaging started".into()),
@@ -5773,6 +5799,78 @@ mod tests {
             assert_eq!(claimed.id, second);
             state.jobs.fail(&second, "private diagnostic").unwrap();
         }
+    }
+
+    /// The player's "try again" has to be able to say "I know it failed, run it
+    /// anyway": a busy GPU or a driver that came back should not need a rescan.
+    #[tokio::test]
+    async fn an_explicit_retry_starts_a_new_transcode_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _session, _csrf) = signed_in(dir.path());
+        let (media_id, _, _) = seed_playable(&state, dir.path());
+        state
+            .db
+            .with_write(|connection| {
+                connection.execute(
+                    "UPDATE media SET video_codec = 'hevc' WHERE id = ?1",
+                    [media_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let media = state.media.get_media(media_id).unwrap().unwrap();
+        let preset = preferred_preset(&media);
+        let variant = localreel_media::transcode_variant_key(preset, None);
+        let dedupe = playback_job_key("transcode", &media, &variant);
+        let payload = serde_json::json!({
+            "media_id": media_id,
+            "preset": preset,
+            "audio_stream": null,
+        })
+        .to_string();
+        let job_id = state
+            .jobs
+            .enqueue("transcode", &payload, Some(&dedupe), 1)
+            .unwrap();
+        let claimed = state.jobs.claim("worker", 60).unwrap().unwrap();
+        assert_eq!(claimed.id, job_id);
+        state.jobs.fail(&job_id, "ffmpeg exploded").unwrap();
+
+        let app = router(state);
+        let polled = app
+            .clone()
+            .oneshot(request_json(
+                "POST",
+                &format!("/api/v1/media/{media_id}/playback"),
+                &_session,
+                &_csrf,
+                "{}".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(polled.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(polled.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["mode"], "failed", "a plain poll reports the failure");
+
+        let retried = app
+            .oneshot(request_json(
+                "POST",
+                &format!("/api/v1/media/{media_id}/playback?retry=true"),
+                &_session,
+                &_csrf,
+                "{}".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            retried.status(),
+            StatusCode::ACCEPTED,
+            "an explicit retry queues the work again"
+        );
     }
 
     #[tokio::test]

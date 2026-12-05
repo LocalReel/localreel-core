@@ -93,6 +93,29 @@ impl ApiError {
     }
 }
 
+/// A stable code for the validation messages the console shows.
+///
+/// Every field check used to come back as `bad_request`, so the console could
+/// only print the English sentence the kernel produced. The messages are ours;
+/// mapping them here gives the client something it can translate without
+/// touching the ninety-odd places that build the error.
+fn invalid_input_code(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.starts_with("username must be ") {
+        "username_length"
+    } else if lower.starts_with("username must start with") {
+        "username_start"
+    } else if lower.starts_with("username may contain") {
+        "username_chars"
+    } else if lower.starts_with("password must be at least") {
+        "password_short"
+    } else if lower.starts_with("password must be at most") {
+        "password_long"
+    } else {
+        "bad_request"
+    }
+}
+
 impl From<KernelError> for ApiError {
     fn from(error: KernelError) -> Self {
         let status = match &error {
@@ -110,13 +133,16 @@ impl From<KernelError> for ApiError {
             | KernelError::MediaDetail { .. }
             | KernelError::LockPoisoned(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        let code = match status {
-            StatusCode::NOT_FOUND => "not_found",
-            StatusCode::CONFLICT => "conflict",
-            StatusCode::BAD_REQUEST => "bad_request",
-            StatusCode::FORBIDDEN => "forbidden",
-            StatusCode::SERVICE_UNAVAILABLE => "unavailable",
-            _ => "internal",
+        let code = match &error {
+            KernelError::InvalidInput(message) => invalid_input_code(message),
+            _ => match status {
+                StatusCode::NOT_FOUND => "not_found",
+                StatusCode::CONFLICT => "conflict",
+                StatusCode::BAD_REQUEST => "bad_request",
+                StatusCode::FORBIDDEN => "forbidden",
+                StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+                _ => "internal",
+            },
         };
         Self {
             status,
