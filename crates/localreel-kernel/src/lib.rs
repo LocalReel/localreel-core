@@ -5,6 +5,7 @@
 //! in-process event bus, a local-first storage abstraction and typed media
 //! operations (ffmpeg/ffprobe). The `localreel-media` crate owns the domain.
 
+pub mod autostart;
 pub mod config;
 pub mod db;
 pub mod error;

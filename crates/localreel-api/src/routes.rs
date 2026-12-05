@@ -124,6 +124,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/admin/config",
             get(admin_config).patch(patch_admin_config),
         )
+        .route(
+            "/api/v1/admin/autostart",
+            get(autostart_status).patch(patch_autostart),
+        )
         .route("/api/v1/admin/cache/gc", post(run_cache_gc))
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/plugins/sandbox-status", get(plugin_sandbox_status))
@@ -513,6 +517,10 @@ async fn admin_config(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
         },
         "scan_watch": config.scan.watch,
         "update_check": config.update.check,
+        // Whether this server asks for a session, and whether that switch can be
+        // turned off at all: LAN access needs it on.
+        "require_sign_in": config.auth.require_sign_in,
+        "require_sign_in_forced": config.allow_remote,
         // Best effort: the address another device on the same network would
         // use. None when there is no route out, which is a normal answer for a
         // machine that is offline.
@@ -539,24 +547,19 @@ fn lan_address(port: u16) -> Option<String> {
 #[derive(Debug, Deserialize)]
 struct AdminConfigPatch {
     allow_remote: Option<bool>,
+    require_sign_in: Option<bool>,
 }
 
-/// Turn remote access on or off by editing the configuration file.
+/// Turn remote access or the sign-in requirement on or off.
 ///
-/// The listener is bound at startup, so this cannot take effect now; the answer
-/// says `restart_required` and the console tells the truth rather than pretending.
+/// Both live in the configuration file and are read at startup, so this cannot
+/// take effect now; the answer says `restart_required` and the console tells the
+/// truth rather than pretending.
 async fn patch_admin_config(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     Json(body): Json<AdminConfigPatch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let Some(allow_remote) = body.allow_remote else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "nothing to change",
-        ));
-    };
     let Some(path) = state.config.config_path.clone() else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -564,19 +567,104 @@ async fn patch_admin_config(
             "this server was started without a configuration file, so there is nowhere to save this",
         ));
     };
-    localreel_kernel::config::set_allow_remote(&path, allow_remote)?;
+    if body.allow_remote.is_none() && body.require_sign_in.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "nothing to change",
+        ));
+    }
+    // Turning LAN access on moves the listener beyond loopback, so the library
+    // and the console must not be open to the network: sign-in follows it on.
+    if body.allow_remote == Some(true) && !state.config.auth.require_sign_in {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "sign_in_required",
+            "enable sign-in before opening the server to the local network",
+        ));
+    }
+    if let Some(allow_remote) = body.allow_remote {
+        localreel_kernel::config::set_allow_remote(&path, allow_remote)?;
+    }
+    if body.require_sign_in == Some(false) && state.config.allow_remote {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "sign_in_required",
+            "sign-in cannot be turned off while the server accepts LAN requests",
+        ));
+    }
+    if let Some(require_sign_in) = body.require_sign_in {
+        localreel_kernel::config::set_require_sign_in(&path, require_sign_in)?;
+    }
+    for (action, value) in [
+        ("config.allow_remote", body.allow_remote),
+        ("config.require_sign_in", body.require_sign_in),
+    ] {
+        if let Some(value) = value {
+            let _ = state.media.record_admin(
+                Some(current.user.id),
+                Some(&current.user.username),
+                action,
+                Some(if value { "on" } else { "off" }),
+                // The file path is noise in a list; the settings panel names it.
+                None,
+            );
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "allow_remote": body.allow_remote,
+        "require_sign_in": body.require_sign_in,
+        "restart_required": true,
+        "config_file": path.to_string_lossy(),
+    })))
+}
+
+/// Whether LocalReel starts with the user session.
+///
+/// Read from the platform's own mechanism (a Run-key value on Windows, an
+/// autostart entry on Linux, a LaunchAgent on macOS) rather than from a setting
+/// of ours: the entry is the truth, and it can be removed by the user or by
+/// another tool.
+async fn autostart_status() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "enabled": localreel_kernel::autostart::is_enabled(),
+        "mechanism": localreel_kernel::autostart::status(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AutostartPatch {
+    enabled: bool,
+}
+
+/// Turn "start with the session" on or off. Takes effect immediately.
+async fn patch_autostart(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+    Json(body): Json<AutostartPatch>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let outcome = if body.enabled {
+        localreel_kernel::autostart::enable()
+    } else {
+        localreel_kernel::autostart::disable()
+    };
+    outcome.map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "autostart",
+            format!("could not change the start-at-login entry: {error}"),
+        )
+    })?;
     let _ = state.media.record_admin(
         Some(current.user.id),
         Some(&current.user.username),
-        "config.allow_remote",
-        Some(if allow_remote { "on" } else { "off" }),
-        // The file path is noise in a list; the settings panel already names it.
+        "config.autostart",
+        Some(if body.enabled { "on" } else { "off" }),
         None,
     );
     Ok(Json(serde_json::json!({
-        "allow_remote": allow_remote,
-        "restart_required": true,
-        "config_file": path.to_string_lossy(),
+        "enabled": localreel_kernel::autostart::is_enabled(),
+        "mechanism": localreel_kernel::autostart::status(),
     })))
 }
 
@@ -3852,10 +3940,24 @@ mod tests {
         state_with_config(dir, None, Vec::new())
     }
 
+    /// The same state with sign-in switched off, which is the shipped default.
+    fn state_without_sign_in(dir: &std::path::Path) -> Arc<AppState> {
+        state_with_auth(dir, None, Vec::new(), false)
+    }
+
     fn state_with_config(
         dir: &std::path::Path,
         config_source: Option<std::path::PathBuf>,
         publishers: Vec<localreel_kernel::config::PluginPublisherConfig>,
+    ) -> Arc<AppState> {
+        state_with_auth(dir, config_source, publishers, true)
+    }
+
+    fn state_with_auth(
+        dir: &std::path::Path,
+        config_source: Option<std::path::PathBuf>,
+        publishers: Vec<localreel_kernel::config::PluginPublisherConfig>,
+        require_sign_in: bool,
     ) -> Arc<AppState> {
         let db = Database::open(dir.join("api.db").to_str().unwrap(), 1).unwrap();
         migrations::apply(&db, "kernel", localreel_kernel::jobs::migrations()).unwrap();
@@ -3867,6 +3969,10 @@ mod tests {
         // touch the operator's real cache.
         let mut config = Config::default();
         config.set_data_dir(dir.to_path_buf());
+        // The default is "no sign-in", which is the right default for a library
+        // on one person's machine. The request-level tests below are about the
+        // session machinery, so the fixture opts in the way an operator would.
+        config.auth.require_sign_in = require_sign_in;
         config.publishers = publishers;
         let media = MediaService::new(db.clone());
         let accounts = localreel_media::AccountService::new(db.clone());
@@ -5835,6 +5941,87 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let response = app.oneshot(request("/api/v1/auth/status")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn without_sign_in_the_library_is_open_and_the_owner_is_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_without_sign_in(dir.path()));
+
+        for uri in [
+            "/api/v1/media",
+            "/api/v1/feed",
+            "/api/v1/sources",
+            "/api/v1/jobs",
+        ] {
+            let response = app.clone().oneshot(request(uri)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{uri} must be readable without a session while sign-in is off"
+            );
+        }
+
+        let response = app
+            .clone()
+            .oneshot(request("/api/v1/auth/status"))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["require_sign_in"], false);
+        assert_eq!(status["setup_required"], false);
+        assert_eq!(status["authenticated"], true);
+        assert_eq!(status["user"]["role"], "admin");
+    }
+
+    #[tokio::test]
+    async fn the_first_run_setup_page_waits_for_sign_in_to_be_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        // Owner still has no password (setup never ran), but sign-in is off.
+        let app = router(state_without_sign_in(dir.path()));
+        let response = app.oneshot(request("/api/v1/auth/status")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // Nothing to set up until somebody asks for accounts: the app opens.
+        assert_eq!(status["setup_required"], false);
+        assert_eq!(status["needs_owner"], true);
+    }
+
+    /// The two switches are not independent: LAN access without a session would
+    /// hand the library and the console to anyone on the network.
+    #[tokio::test]
+    async fn opening_the_lan_requires_sign_in_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("localreel.toml");
+        std::fs::write(&config_file, "[server]\nport = 3001\n").unwrap();
+        let mut state = state_without_sign_in(dir.path());
+        Arc::get_mut(&mut state)
+            .expect("a fresh state has no other owners")
+            .config
+            .config_path = Some(config_file.clone());
+        let app = router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/admin/config")
+                    .header("host", "127.0.0.1:3001")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"allow_remote":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // Nothing was written: the file still says nothing about LAN access.
+        let text = std::fs::read_to_string(&config_file).unwrap();
+        assert!(!text.contains("allow_remote = true"), "{text}");
     }
 
     #[tokio::test]

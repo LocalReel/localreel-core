@@ -20,8 +20,9 @@ pub struct Release {
     /// Human page for the release.
     pub url: String,
     pub published_at: Option<String>,
-    /// Direct download of `localreel-<version>-x64-setup.exe`, when attached.
-    pub setup_url: Option<String>,
+    /// Direct download of the Windows installer (`localreel-<version>-x64.msi`),
+    /// when attached. Older releases carry a `-setup.exe` instead.
+    pub installer_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,13 +66,13 @@ pub fn parse_release(body: &str) -> Result<Release, String> {
         .get("published_at")
         .and_then(|at| at.as_str())
         .map(str::to_owned);
-    let setup_url = value
+    let installer_url = value
         .get("assets")
         .and_then(|assets| assets.as_array())
         .and_then(|assets| {
             assets.iter().find_map(|asset| {
                 let name = asset.get("name").and_then(|name| name.as_str())?;
-                if !name.ends_with("-setup.exe") {
+                if !(name.ends_with(".msi") || name.ends_with("-setup.exe")) {
                     return None;
                 }
                 asset
@@ -84,7 +85,7 @@ pub fn parse_release(body: &str) -> Result<Release, String> {
         version: normalize_version(tag),
         url,
         published_at,
-        setup_url,
+        installer_url,
     })
 }
 
@@ -161,7 +162,7 @@ impl Status {
                 "version": release.version,
                 "url": release.url,
                 "published_at": release.published_at,
-                "setup_url": release.setup_url,
+                "installer_url": release.installer_url,
             })),
             "update_available": self.update_available,
             "checked_at": self.checked_at,
@@ -196,19 +197,21 @@ mod tests {
         }"#;
         let release = parse_release(body).unwrap();
         assert_eq!(release.version, "0.5.5");
+        // The MSI wins when a release carries both, which is the case during
+        // the migration from the 0.5.x setup.exe.
         assert_eq!(
-            release.setup_url.as_deref(),
-            Some("https://example.invalid/setup.exe")
+            release.installer_url.as_deref(),
+            Some("https://example.invalid/app.msi")
         );
         assert!(is_newer(&release.version, "0.5.4"));
     }
 
     #[test]
-    fn a_release_without_the_setup_asset_still_parses() {
+    fn a_release_without_an_installer_still_parses() {
         let body = r#"{"tag_name": "v0.6.0", "assets": []}"#;
         let release = parse_release(body).unwrap();
         assert_eq!(release.version, "0.6.0");
-        assert!(release.setup_url.is_none());
+        assert!(release.installer_url.is_none());
     }
 
     #[test]
@@ -217,7 +220,7 @@ mod tests {
             version: "0.5.5".into(),
             url: "https://example.invalid".into(),
             published_at: None,
-            setup_url: None,
+            installer_url: None,
         };
         let cached = CachedCheck {
             checked_at: 1,

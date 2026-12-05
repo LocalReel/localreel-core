@@ -93,6 +93,19 @@ pub struct Config {
     pub plugin_runtime: PluginRuntimeConfig,
     /// Whether the admin page may ask GitHub for the latest release.
     pub update: UpdateConfig,
+    /// Whether requests must be signed in.
+    ///
+    /// Off by default: LocalReel is a library on your own machine, and making
+    /// somebody invent a password before they can watch their own files is
+    /// friction, not security. It has to be on for LAN access, and the console
+    /// offers the switch.
+    pub auth: AuthConfig,
+}
+
+/// Whether a session is required, and nothing else yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AuthConfig {
+    pub require_sign_in: bool,
 }
 
 /// Remote release checking, and the signed manifest behind the update button.
@@ -339,6 +352,7 @@ impl Default for Config {
                 app_container: false,
             },
             update: UpdateConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
@@ -458,6 +472,9 @@ impl Config {
         }
         if let Some(value) = file.server.allow_remote {
             self.allow_remote = value;
+        }
+        if let Some(value) = file.server.require_sign_in {
+            self.auth.require_sign_in = value;
         }
         if !file.server.allowed_origins.is_empty() {
             self.allowed_origins = file.server.allowed_origins;
@@ -644,6 +661,14 @@ impl Config {
         }
         if let Some(value) = env_bool("LOCALREEL_ALLOW_REMOTE")? {
             self.allow_remote = value;
+        }
+        if let Some(value) = env_bool("LOCALREEL_REQUIRE_SIGN_IN")? {
+            self.auth.require_sign_in = value;
+        }
+        // Same rule as the file: LAN access always means somebody has to sign
+        // in, whatever the other switches say.
+        if self.allow_remote {
+            self.auth.require_sign_in = true;
         }
         if let Some(value) = env_u64("LOCALREEL_JOB_WORKERS")? {
             self.jobs.workers = usize::try_from(value)
@@ -1132,6 +1157,10 @@ struct ServerFile {
     host: Option<String>,
     port: Option<u16>,
     allow_remote: Option<bool>,
+    /// Require a session. Absent means the default (off) unless remote access is
+    /// on, which forces it.
+    #[serde(default)]
+    require_sign_in: Option<bool>,
     web_dir: Option<PathBuf>,
     /// Extra origins accepted when remote access is on, for a reverse proxy
     /// whose public name differs from the Host header the server sees.
@@ -1326,6 +1355,24 @@ pub fn set_allow_remote(path: &Path, value: bool) -> Result<()> {
         document.insert("server", toml_edit::Item::Table(toml_edit::Table::new()));
     }
     document["server"]["allow_remote"] = toml_edit::value(value);
+    std::fs::write(path, document.to_string())?;
+    Ok(())
+}
+
+/// Write `[server] require_sign_in` into an existing configuration file.
+///
+/// Same contract as [`set_allow_remote`]: the document is edited in place so
+/// comments survive, and the caller owns the "restart required" message.
+pub fn set_require_sign_in(path: &Path, value: bool) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| KernelError::Config(format!("cannot read {}: {error}", path.display())))?;
+    let mut document = text.parse::<toml_edit::DocumentMut>().map_err(|error| {
+        KernelError::Config(format!("{} is not valid TOML: {error}", path.display()))
+    })?;
+    if !document.contains_key("server") {
+        document.insert("server", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    document["server"]["require_sign_in"] = toml_edit::value(value);
     std::fs::write(path, document.to_string())?;
     Ok(())
 }

@@ -95,6 +95,12 @@ pub struct StatusResponse {
     pub authenticated: bool,
     pub user: Option<User>,
     pub mode: &'static str,
+    /// Whether this server asks for a session. False means the page opens
+    /// straight into the library and must not show a sign-in screen.
+    pub require_sign_in: bool,
+    /// Whether the owner account still has no password. Only meaningful when
+    /// sign-in is on: that is the first-run state the UI has to resolve.
+    pub needs_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub csrf: Option<String>,
 }
@@ -113,15 +119,19 @@ pub struct SessionResponse {
 
 /// Login and first-run setup.
 pub async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let setup_required = state.accounts.setup_required().unwrap_or(false);
+    let needs_owner = state.accounts.setup_required().unwrap_or(false);
+    let require_sign_in = state.config.auth.require_sign_in;
     let current = current_user(&state, &headers);
     let csrf = current.as_ref().map(|session| session.csrf.clone());
     let user = current.map(|session| session.user);
     Json(StatusResponse {
-        setup_required,
+        // First-run setup only exists where there is a sign-in to set up.
+        setup_required: require_sign_in && needs_owner,
         authenticated: user.is_some(),
         user,
         mode: state.config.mode.as_str(),
+        require_sign_in,
+        needs_owner,
         csrf,
     })
     .into_response()
@@ -335,6 +345,12 @@ pub async fn delete_user(
 }
 
 /// Resolve the session cookie and enforce CSRF for state-changing requests.
+///
+/// When the console has sign-in switched off, every request is treated as the
+/// owner: LocalReel is then a library on one person's machine, and asking them
+/// to sign in to their own files is friction rather than protection. The
+/// loopback guard still runs in front of this, and turning LAN access on forces
+/// sign-in back on (see `config::Config`), so this is not an open door.
 pub async fn authenticate(
     State(state): State<Arc<AppState>>,
     mut request: Request,
@@ -346,6 +362,16 @@ pub async fn authenticate(
         .any(|public| path == *public || path.starts_with(public))
     {
         return next.run(request).await;
+    }
+
+    if !state.config.auth.require_sign_in {
+        match owner_identity(&state) {
+            Ok(current) => {
+                request.extensions_mut().insert(current);
+                return next.run(request).await;
+            }
+            Err(error) => return ApiError::from(error).into_response(),
+        }
     }
 
     let Some(token) = cookie(request.headers(), SESSION_COOKIE) else {
@@ -396,8 +422,31 @@ pub async fn require_admin(request: Request, next: Next) -> Response {
 }
 
 fn current_user(state: &AppState, headers: &HeaderMap) -> Option<CurrentUser> {
+    if !state.config.auth.require_sign_in {
+        return owner_identity(state).ok();
+    }
     let token = cookie(headers, SESSION_COOKIE)?;
     state.accounts.session(&token).ok().flatten()
+}
+
+/// The owner account, used as the identity while sign-in is off.
+///
+/// The migration always creates it, so a missing row means the database was
+/// tampered with; that is reported rather than silently serving as `admin`.
+fn owner_identity(state: &AppState) -> Result<CurrentUser, localreel_kernel::error::KernelError> {
+    let user = state
+        .accounts
+        .get_user(localreel_media::account::OWNER_ID)?
+        .ok_or_else(|| {
+            localreel_kernel::error::KernelError::NotFound("the owner account".to_string())
+        })?;
+    Ok(CurrentUser {
+        user,
+        // No session exists, so there is no CSRF token to echo. The loopback
+        // guard already refuses cross-origin callers, which is the protection
+        // the token adds once a cookie is involved.
+        csrf: String::new(),
+    })
 }
 
 fn requires_csrf(method: &Method) -> bool {

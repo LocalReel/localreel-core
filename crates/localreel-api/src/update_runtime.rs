@@ -217,7 +217,10 @@ impl Runtime {
             .ok_or_else(|| format!("this release has no build for {}", Platform::current()))?;
         if !matches!(
             asset.kind,
-            localreel_update::AssetKind::Setup | localreel_update::AssetKind::SetupDesktop
+            localreel_update::AssetKind::Msi
+                | localreel_update::AssetKind::MsiDesktop
+                | localreel_update::AssetKind::Setup
+                | localreel_update::AssetKind::SetupDesktop
         ) {
             return Err(format!(
                 "this release carries a {} for {}, not an installer; update it by hand",
@@ -242,15 +245,21 @@ impl Runtime {
 
     /// Run the verified installer, then let the caller stop the server.
     ///
-    /// The setup is spawned with `/wait`: it blocks until this process is gone
-    /// before it touches the install directory, which is the only way Windows
-    /// lets the running executable be replaced.
+    /// The plan waits for this process to exit before it touches the install
+    /// directory, which is the only way Windows lets the running executable be
+    /// replaced. The launcher is started without a console window: an updater
+    /// that flashes a PowerShell window reads like a malware dropper.
     pub fn apply(&self) -> Result<(), String> {
         self.apply_with(|plan| {
-            std::process::Command::new(&plan.program)
-                .args(&plan.args)
-                .spawn()
-                .map(|_| ())
+            let mut command = std::process::Command::new(&plan.program);
+            command.args(&plan.args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            command.spawn().map(|_| ())
         })
     }
 
@@ -343,16 +352,14 @@ mod tests {
     /// of the installer the plan describes, then `Installing` so the caller
     /// knows to stop the server.
     #[test]
-    fn applying_runs_the_installer_and_moves_to_installing() {
+    fn applying_runs_msiexec_and_moves_to_installing() {
         let dir = tempfile::tempdir().unwrap();
         let install_dir = dir.path().join("LocalReel");
         std::fs::create_dir_all(&install_dir).unwrap();
-        let setup = install_dir.join("localreel-setup.exe");
-        std::fs::write(&setup, b"stub").unwrap();
-        let payload = dir.path().join("downloaded-setup.exe");
+        let payload = dir.path().join("localreel-0.5.10-x64.msi");
         std::fs::write(&payload, b"stub payload").unwrap();
 
-        let runtime = Runtime::with_install(install::InstallKind::PerUserSetup {
+        let runtime = Runtime::with_install(install::InstallKind::PerUserMsi {
             install_dir: install_dir.clone(),
         });
         {
@@ -372,21 +379,18 @@ mod tests {
             .unwrap();
 
         let (program, args) = launched.expect("the installer must be launched once");
-        // The plan runs the downloaded installer, not the one already on disk:
-        // that is the whole point of downloading it first.
-        assert_eq!(program, payload, "the launched program must be the payload");
+        // The launcher is the sequencer, not the package: it waits for this
+        // process and then runs msiexec on the downloaded MSI.
         assert!(
-            args.iter().any(|arg| arg == "/S"),
-            "silent install: {args:?}"
+            program.to_string_lossy().ends_with("powershell.exe"),
+            "{program:?}"
         );
-        assert!(
-            args.iter().any(|arg| arg == "/wait"),
-            "it waits for us: {args:?}"
-        );
-        assert!(
-            args.iter().any(|arg| arg.starts_with("--dir=")),
-            "the installer is told where: {args:?}"
-        );
+        let script = args.last().expect("a script argument");
+        assert!(script.contains("msiexec.exe"), "{script}");
+        assert!(script.contains("/norestart"), "{script}");
+        // The downloaded file is what gets installed, not one already on disk:
+        // that is the whole point of downloading and verifying it first.
+        assert!(script.contains(&payload.display().to_string()), "{script}");
         assert_eq!(runtime.download_json()["phase"], "installing");
     }
 
@@ -395,11 +399,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let install_dir = dir.path().join("LocalReel");
         std::fs::create_dir_all(&install_dir).unwrap();
-        std::fs::write(install_dir.join("localreel-setup.exe"), b"stub").unwrap();
-        let payload = dir.path().join("downloaded-setup.exe");
+        let payload = dir.path().join("localreel-0.5.10-x64.msi");
         std::fs::write(&payload, b"stub payload").unwrap();
 
-        let runtime = Runtime::with_install(install::InstallKind::PerUserSetup { install_dir });
+        let runtime = Runtime::with_install(install::InstallKind::PerUserMsi { install_dir });
         {
             let mut state = runtime.inner.state.lock().unwrap();
             state.phase = Phase::Ready;

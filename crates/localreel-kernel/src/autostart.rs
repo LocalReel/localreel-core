@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use localreel_kernel::error::{KernelError, Result};
+use crate::error::{KernelError, Result};
 
 /// The per-user Run key. A scheduled task with a logon trigger needs
 /// administrator rights, and the MSI installs per user, so this is the only
@@ -152,13 +152,18 @@ fn xdg_entry(exe: &str) -> String {
     )
 }
 
+/// Whether a start-with-the-session entry exists right now.
+pub fn is_enabled() -> bool {
+    match current_backend() {
+        Backend::RunKey { name, .. } => run_key_exists(&name),
+        Backend::File { path, .. } => path.is_file(),
+    }
+}
+
 /// Read the current state without changing anything.
 pub fn status() -> String {
     let backend = current_backend();
-    let installed = match &backend {
-        Backend::RunKey { name, .. } => run_key_exists(name),
-        Backend::File { path, .. } => path.is_file(),
-    };
+    let installed = is_enabled();
     let state = if installed { "enabled" } else { "disabled" };
     format!("{state} ({})", backend.describe())
 }

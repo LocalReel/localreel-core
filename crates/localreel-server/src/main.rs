@@ -1,4 +1,3 @@
-mod autostart;
 mod launch;
 mod logging;
 mod tray;
@@ -265,14 +264,14 @@ fn migrate() -> anyhow::Result<()> {
 
 fn autostart(action: AutostartAction) -> anyhow::Result<()> {
     match action {
-        AutostartAction::Status => println!("autostart: {}", autostart::status()),
+        AutostartAction::Status => println!("autostart: {}", localreel_kernel::autostart::status()),
         AutostartAction::Enable => {
-            autostart::enable()?;
-            println!("autostart: {}", autostart::status());
+            localreel_kernel::autostart::enable()?;
+            println!("autostart: {}", localreel_kernel::autostart::status());
         }
         AutostartAction::Disable => {
-            autostart::disable()?;
-            println!("autostart: {}", autostart::status());
+            localreel_kernel::autostart::disable()?;
+            println!("autostart: {}", localreel_kernel::autostart::status());
         }
     }
     Ok(())
@@ -293,7 +292,7 @@ fn doctor() -> anyhow::Result<()> {
     println!("LocalReel doctor");
     println!("  version:   {}", localreel_kernel::VERSION);
     println!("  mode:      {} ({})", config.mode, config.mode_source);
-    println!("  autostart: {}", autostart::status());
+    println!("  autostart: {}", localreel_kernel::autostart::status());
     println!(
         "  config:    {}",
         source

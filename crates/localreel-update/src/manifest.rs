@@ -245,15 +245,24 @@ impl Manifest {
 
     /// The installer for one edition.
     ///
-    /// A desktop installation must not be updated with the thin installer (the
-    /// shell would vanish) and a server installation must not be updated with
-    /// the desktop one (300 MB nobody asked for), so the two kinds are looked
-    /// up separately. `Setup` remains the fallback for a desktop installation
-    /// only when no desktop build exists for this release.
+    /// One MSI now carries both shapes — the desktop window is a feature of the
+    /// same package — so the edition only decides the order in which the two
+    /// MSI entries are tried, and the legacy setups remain as a fallback for a
+    /// machine that is still on a 0.5.x release.
     pub fn asset_for_edition(&self, platform: Platform, edition: Edition) -> Option<&Asset> {
         let preferred = match edition {
-            Edition::Desktop => [AssetKind::SetupDesktop, AssetKind::Setup],
-            Edition::Server => [AssetKind::Setup, AssetKind::SetupDesktop],
+            Edition::Desktop => [
+                AssetKind::Msi,
+                AssetKind::MsiDesktop,
+                AssetKind::SetupDesktop,
+                AssetKind::Setup,
+            ],
+            Edition::Server => [
+                AssetKind::Msi,
+                AssetKind::MsiDesktop,
+                AssetKind::Setup,
+                AssetKind::SetupDesktop,
+            ],
         };
         preferred.iter().find_map(|kind| {
             self.assets
