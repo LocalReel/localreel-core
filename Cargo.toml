@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 members = [
     "crates/localreel-format",
     "crates/localreel-plugin",
