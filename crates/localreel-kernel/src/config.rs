@@ -1079,6 +1079,94 @@ pub fn set_plugin_enabled(path: &Path, package: &str, enabled: bool) -> Result<b
     Ok(true)
 }
 
+/// Drop one `[[plugins]]` entry from the configuration file.
+///
+/// Uninstalling is not "enabled = false": the entry has to be gone, otherwise
+/// the next start loads a package that is no longer installed. As in
+/// [`set_plugin_enabled`], only the matching table is touched, so comments and
+/// the order of everything else survive. Returns `Ok(false)` when no entry names
+/// `package` — the plugin may have been started from environment variables only.
+pub fn remove_plugin(path: &Path, package: &str) -> Result<bool> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| KernelError::Config(format!("cannot read {}: {error}", path.display())))?;
+    let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+        KernelError::Config(format!("cannot parse {}: {error}", path.display()))
+    })?;
+    let wanted = normalize_package(package);
+    let mut found = false;
+    // A comment above the entry is that entry's prefix in toml_edit, so removing
+    // the table would take the operator's note with it. Remember it and hand it
+    // to whatever follows.
+    let mut orphan = String::new();
+    if let Some(plugins) = document
+        .get_mut("plugins")
+        .and_then(|item| item.as_array_of_tables_mut())
+    {
+        // Remove from the end so an earlier removal cannot shift the index of a
+        // later match.
+        for index in (0..plugins.len()).rev() {
+            let matched = plugins
+                .get(index)
+                .and_then(|entry| entry.get("package"))
+                .and_then(|item| item.as_str())
+                .is_some_and(|value| normalize_package(value) == wanted);
+            if !matched {
+                continue;
+            }
+            let removed = plugins
+                .get(index)
+                .and_then(|entry| entry.decor().prefix())
+                .and_then(|raw| raw.as_str())
+                .map(str::to_string)
+                .unwrap_or_default();
+            plugins.remove(index);
+            found = true;
+            if removed.trim().is_empty() {
+                continue;
+            }
+            match plugins.get_mut(index) {
+                Some(next) => {
+                    let existing = next
+                        .decor()
+                        .prefix()
+                        .and_then(|raw| raw.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    next.decor_mut().set_prefix(format!("{removed}{existing}"));
+                }
+                None => orphan.push_str(&removed),
+            }
+        }
+    }
+    if !orphan.is_empty() {
+        document
+            .as_table_mut()
+            .decor_mut()
+            .set_suffix(format!("\n{orphan}"));
+    }
+    if !found {
+        return Ok(false);
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "localreel.toml".to_string());
+    let temp = path.with_file_name(format!(".{file_name}.tmp"));
+    std::fs::write(&temp, document.to_string()).map_err(|error| {
+        KernelError::Config(format!("cannot write {}: {error}", temp.display()))
+    })?;
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        KernelError::Config(format!("cannot replace {}: {error}", path.display()))
+    })?;
+    Ok(true)
+}
+
 fn normalize_package(value: &str) -> String {
     value.replace('\\', "/").trim().to_string()
 }
@@ -1635,6 +1723,45 @@ package = "plugins/other.lrplug"
         assert_eq!(parsed.plugins.len(), 1);
         assert!(parsed.plugins[0].enabled);
         assert_eq!(parsed.plugins[0].publisher.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn uninstalling_removes_only_the_matching_plugin_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("localreel.toml");
+        std::fs::write(
+            &path,
+            r#"# operator notes
+[[plugins]]
+package = "plugins/demo.lrplug"
+sha256 = "aa"
+
+[[plugins]]
+package = "plugins/other.lrplug"
+enabled = false
+
+[server]
+port = 3001
+"#,
+        )
+        .unwrap();
+
+        // A Windows-printed path matches the `/` form the file uses.
+        assert!(remove_plugin(&path, "plugins\\demo.lrplug").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# operator notes"), "comments must survive");
+        let parsed: ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.plugins.len(), 1);
+        assert_eq!(
+            parsed.plugins[0].package,
+            std::path::PathBuf::from("plugins/other.lrplug")
+        );
+        assert!(!parsed.plugins[0].enabled);
+
+        // Removing something that is not configured changes nothing.
+        assert!(!remove_plugin(&path, "plugins/missing.lrplug").unwrap());
+        let parsed: ConfigFile = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.plugins.len(), 1);
     }
 
     #[test]

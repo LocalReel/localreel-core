@@ -27,6 +27,9 @@ persistent job queue.
   accounts; watch progress, likes and favourites are per account; passwords
   are Argon2id hashes, sessions live in the database and writes carry a CSRF
   token.
+- **Paired devices** — native clients exchange an account password for a
+  long-lived bearer token, stored only as a hash; the console lists paired
+  phones and can sign one out, and a password change ends them all.
 - **Two personas** — `localreel serve` decides whether it was started by a
   person (opens the web UI, heals a busy port) or by a service manager
   (fixed port, no window); `--mode` and `LOCALREEL_MODE` override it.

@@ -48,5 +48,10 @@ pub fn list() -> &'static [Migration] {
             name: "admin_audit",
             sql: include_str!("../migrations/0009_admin_audit.sql"),
         },
+        Migration {
+            version: 10,
+            name: "devices",
+            sql: include_str!("../migrations/0010_devices.sql"),
+        },
     ]
 }

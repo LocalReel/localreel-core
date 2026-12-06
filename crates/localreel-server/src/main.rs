@@ -860,6 +860,11 @@ async fn serve(
             info!(removed, "removed expired sessions");
         }
     }
+    if let Ok(removed) = accounts.purge_expired_devices() {
+        if removed > 0 {
+            info!(removed, "removed expired devices");
+        }
+    }
     if accounts.setup_required().unwrap_or(false) {
         println!("  First run: open the UI and set the owner password.");
         println!();

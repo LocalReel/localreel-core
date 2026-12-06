@@ -59,6 +59,8 @@ fn notify(sink: &dyn ProviderSink, shared: &Shared, id: &str) {
 pub(crate) enum Intent {
     Restart(String),
     SetEnabled(String, bool),
+    /// Stop the process and forget the entry: the plugin is no longer installed.
+    Remove(String),
     /// Re-run convergence after the host replaced an entry in place.
     Wake,
     Shutdown,
@@ -111,6 +113,7 @@ pub(crate) fn run(
             Ok(Intent::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Intent::Restart(id)) => restart(&shared, &id),
             Ok(Intent::SetEnabled(id, enabled)) => set_enabled(&shared, &id, enabled),
+            Ok(Intent::Remove(id)) => remove(&shared, &sink, &id),
             Ok(Intent::Wake) => {}
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -602,6 +605,20 @@ fn set_enabled(shared: &Shared, id: &str, enabled: bool) {
             entry.descriptor.state = PluginState::Disabled;
             entry.descriptor.running = false;
         }
+    }
+}
+
+/// Stop a plugin and forget it.
+///
+/// Uninstalling is a stop that also drops the entry, so the supervisor cannot
+/// bring it back on the next convergence pass: after this returns the id is no
+/// longer in `entries`, and `descriptor()` no longer reports it.
+fn remove(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str) {
+    stop_entry(shared, sink, id, "uninstalled", Desired::Stopped);
+    let removed = shared.write().entries.remove(id).is_some();
+    if removed {
+        shared.record_audit(id, "remove", "uninstalled");
+        info!(plugin = %id, "plugin removed from the host");
     }
 }
 

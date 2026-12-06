@@ -54,6 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/status", get(auth::status))
         .route("/api/v1/auth/setup", post(auth::setup))
         .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/device", post(auth::device_login))
         .route("/api/v1/auth/logout", post(auth::logout))
         // A share link is the only resource an unauthenticated request may
         // name; it grants read access to one item and nothing else.
@@ -83,6 +84,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     // Any signed-in account: the shared library plus that account's own state.
     let user_api = Router::new()
         .route("/api/v1/auth/me", get(auth::me))
+        .route(
+            "/api/v1/auth/device/revoke",
+            post(auth::revoke_current_device),
+        )
         .route("/api/v1/media", get(list_media))
         .route("/api/v1/feed", get(feed))
         .route("/api/v1/series", get(list_series))
@@ -130,6 +135,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/admin/cache/gc", post(run_cache_gc))
         .route("/api/v1/plugins", get(list_plugins))
+        // Uninstall: stop it, drop the config entry, delete the package
+        // LocalReel installed. The id is in the path so a DELETE names exactly
+        // one plugin.
+        .route("/api/v1/plugins/:id", delete(plugin_uninstall))
         .route("/api/v1/plugins/sandbox-status", get(plugin_sandbox_status))
         .route("/api/v1/plugins/:id/icon", get(plugin_icon))
         .route(
@@ -213,6 +222,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/admin/sessions/:id/revoke",
             post(auth::revoke_session),
+        )
+        .route("/api/v1/admin/devices", get(auth::list_devices))
+        .route(
+            "/api/v1/admin/devices/:id/revoke",
+            post(auth::revoke_device),
         )
         .route_layer(axum::middleware::from_fn(auth::require_admin));
 
@@ -2128,6 +2142,79 @@ async fn plugin_logs(
     let bytes = query.bytes.unwrap_or(8192).clamp(1, 64 * 1024);
     let log = state.plugins.logs(&id, bytes).unwrap_or_default();
     Ok(Json(serde_json::json!({ "id": id, "log": log })))
+}
+
+/// Uninstall one plugin: stop it, remove its `[[plugins]]` entry and delete the
+/// package LocalReel installed for it.
+///
+/// The order matters. The process is stopped first, because a running sidecar
+/// may still hold its package open; then the configuration entry is removed, so
+/// the next start does not try to load a package that is about to disappear; the
+/// files go last.
+///
+/// Only a package under the install root is deleted: one the operator configured
+/// by hand (or from a network share) is a file this server did not create and
+/// must not remove. `package_removed` in the answer says which case happened.
+async fn plugin_uninstall(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !safe_package_segment(&id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_package_name",
+            "the plugin id is not valid",
+        ));
+    }
+    let Some(package) = state.plugins.package_of(&id) else {
+        return Err(ApiError::not_found(format!("plugin '{id}'")));
+    };
+    let config_path = state.config_source.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "config_unavailable",
+            "there is no configuration file to update",
+        )
+    })?;
+
+    state.plugins.remove(&id)?;
+    // Wait for the supervisor to drop the entry before touching files: deleting
+    // a package the process still holds fails on Windows, and the answer should
+    // describe the state the operator ends up in.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while state.plugins.descriptor(&id).is_some() {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let removed_entry = localreel_kernel::config::remove_plugin(config_path, &package)?;
+
+    // Delete only what this server installed: `<install root>/packages/<id>/`.
+    let install_root = state.plugins.install_root();
+    let plugin_dir = install_root.join("packages").join(&id);
+    let configured = std::path::Path::new(&package);
+    let package_removed = if configured.starts_with(&plugin_dir) && plugin_dir.exists() {
+        std::fs::remove_dir_all(&plugin_dir).is_ok()
+    } else {
+        false
+    };
+
+    audit_package_event(
+        &state,
+        &id,
+        "plugin.uninstall",
+        "uninstalled",
+        &format!("package={package} package_removed={package_removed}"),
+        Some(current.user.id),
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "config_removed": removed_entry,
+        "package_removed": package_removed,
+    })))
 }
 
 async fn admin_health(
@@ -5617,6 +5704,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uninstalling_an_unknown_plugin_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, csrf) = signed_in(dir.path());
+        let app = router(state);
+
+        let response = app
+            .oneshot(request_json(
+                "DELETE",
+                "/api/v1/plugins/nope",
+                &session,
+                &csrf,
+                String::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn media_detail_carries_its_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let (state, session, _csrf) = signed_in(dir.path());
@@ -6058,6 +6164,109 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = app.oneshot(request("/api/v1/auth/status")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_device_token_authenticates_without_a_cookie_or_csrf() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _session, _csrf) = signed_in(dir.path());
+        let device = state
+            .accounts
+            .create_device(1, "Pixel", Some("LocalReel Android test"))
+            .unwrap();
+        let token = device.token.clone();
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header("host", "127.0.0.1:3001")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // A mutation is allowed without the CSRF header: a bearer token is not
+        // a cookie and no browser attaches it automatically.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/device/revoke")
+                    .header("host", "127.0.0.1:3001")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header("host", "127.0.0.1:3001")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn device_sign_in_returns_a_working_bearer_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _session, _csrf) = signed_in(dir.path());
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/device")
+                    .header("host", "127.0.0.1:3001")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        40000,
+                    ))))
+                    .body(Body::from(
+                        r#"{"username":"owner","password":"correct horse","name":"Pixel"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token = value["token"].as_str().expect("a token").to_string();
+        assert_eq!(value["user"]["username"], "owner");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/me")
+                    .header("host", "127.0.0.1:3001")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 

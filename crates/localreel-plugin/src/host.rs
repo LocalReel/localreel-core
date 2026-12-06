@@ -643,6 +643,16 @@ impl PluginHost {
         self.send(Intent::SetEnabled(id.to_string(), enabled))
     }
 
+    /// Remove a plugin from the running host.
+    ///
+    /// The process is stopped first, then the entry is dropped, so a removed
+    /// plugin cannot be restarted by the supervisor. The caller owns the rest of
+    /// the uninstall: the configuration entry and the package on disk.
+    pub fn remove(&self, id: &str) -> Result<()> {
+        self.require_entry(id)?;
+        self.send(Intent::Remove(id.to_string()))
+    }
+
     fn require_entry(&self, id: &str) -> Result<()> {
         if self.shared.read().entries.contains_key(id) {
             Ok(())
@@ -1990,6 +2000,10 @@ mod tests {
         ));
         assert!(matches!(
             host.set_enabled("nope", false).unwrap_err(),
+            KernelError::NotFound(_)
+        ));
+        assert!(matches!(
+            host.remove("nope").unwrap_err(),
             KernelError::NotFound(_)
         ));
     }

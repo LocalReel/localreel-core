@@ -34,6 +34,11 @@ pub const SESSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 /// Do not write `last_seen_at` more often than this.
 pub const SESSION_TOUCH_SECS: i64 = 300;
 
+/// How long a paired native client stays valid without a password change.
+pub const DEVICE_TTL_SECS: i64 = 90 * 24 * 60 * 60;
+/// Do not write `last_used_at` more often than this.
+pub const DEVICE_TOUCH_SECS: i64 = 300;
+
 /// What an account may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +135,44 @@ pub fn session_public_id(token: &str) -> String {
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// A freshly issued device token. The token is shown once to the app; the
+/// server keeps only its hash.
+#[derive(Debug, Clone)]
+pub struct DeviceSession {
+    pub id: String,
+    pub token: String,
+    pub expires_at: i64,
+}
+
+/// One paired client, as the console sees it.
+///
+/// `id` is derived from the token hash, so it names a device without being
+/// usable as a credential.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub user_id: i64,
+    pub username: String,
+    pub role: Role,
+    pub name: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_used_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+}
+
+fn sha256_hex(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A device's public name: the first 8 bytes of its token hash, hex.
+fn device_public_id(token: &str) -> String {
+    sha256_hex(token).chars().take(16).collect()
 }
 
 /// Changes an administrator may apply to an account.
@@ -386,6 +429,175 @@ impl AccountService {
         })
     }
 
+    /// Issue a long-lived bearer token for a native client.
+    ///
+    /// The token is returned exactly once. Only its SHA-256 hash is stored, so
+    /// a database copy cannot be replayed the way a session cookie could.
+    pub fn create_device(
+        &self,
+        user_id: i64,
+        name: &str,
+        user_agent: Option<&str>,
+    ) -> Result<DeviceSession> {
+        let now = now_secs();
+        let token = format!("lr1_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let hash = sha256_hex(&token);
+        let public_id = device_public_id(&token);
+        let expires_at = now + DEVICE_TTL_SECS;
+        let name = clean_device_name(name);
+        let agent = user_agent.map(|agent| agent.chars().take(200).collect::<String>());
+        self.db.with_write(|connection| {
+            connection.execute(
+                "INSERT INTO devices
+                    (id, token_hash, user_id, name, created_at, last_used_at, expires_at, user_agent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+                params![public_id, hash, user_id, name, now, expires_at, agent],
+            )?;
+            Ok(())
+        })?;
+        Ok(DeviceSession {
+            id: public_id,
+            token,
+            expires_at,
+        })
+    }
+
+    /// Resolve a bearer token to its account, refreshing the activity stamp.
+    pub fn device(&self, token: &str) -> Result<Option<CurrentUser>> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let hash = sha256_hex(token);
+        let now = now_secs();
+        let found = self.db.with_read(|connection| {
+            let row = connection
+                .query_row(
+                    "SELECT d.expires_at, d.last_used_at,
+                            u.id, u.username, u.role, u.enabled,
+                            u.created_at, u.updated_at, u.last_login_at
+                     FROM devices d JOIN users u ON u.id = d.user_id
+                     WHERE d.token_hash = ?1",
+                    [&hash],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            user_from_row(row, 2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })?;
+
+        let Some((expires_at, last_used_at, user)) = found else {
+            return Ok(None);
+        };
+        if expires_at <= now || !user.enabled {
+            self.revoke_device_by_token(token)?;
+            return Ok(None);
+        }
+        if now - last_used_at >= DEVICE_TOUCH_SECS {
+            self.db.with_write(|connection| {
+                connection.execute(
+                    "UPDATE devices SET last_used_at = ?1, expires_at = ?2 WHERE token_hash = ?3",
+                    params![now, now + DEVICE_TTL_SECS, hash],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(Some(CurrentUser {
+            user,
+            // A bearer credential is never sent automatically by a browser, so
+            // there is no cross-site request to prove with a CSRF token.
+            csrf: String::new(),
+        }))
+    }
+
+    /// Every paired client, newest activity first.
+    pub fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
+        let now = now_secs();
+        let rows = self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT d.id, d.user_id, u.username, u.role, d.name,
+                        d.created_at, d.expires_at, d.last_used_at, d.user_agent
+                 FROM devices d JOIN users u ON u.id = d.user_id
+                 WHERE d.expires_at > ?1
+                 ORDER BY d.last_used_at DESC",
+            )?;
+            let rows = statement
+                .query_map([now], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })?;
+        rows.into_iter()
+            .map(
+                |(
+                    id,
+                    user_id,
+                    username,
+                    role,
+                    name,
+                    created_at,
+                    expires_at,
+                    last_used_at,
+                    agent,
+                )| {
+                    Ok(DeviceInfo {
+                        id,
+                        user_id,
+                        username,
+                        role: Role::parse(&role)?,
+                        name,
+                        created_at,
+                        expires_at,
+                        last_used_at,
+                        user_agent: agent,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// End one device by its public id. Returns `false` when nothing matched.
+    pub fn revoke_device(&self, public_id: &str) -> Result<bool> {
+        let removed = self.db.with_write(|connection| {
+            Ok(connection.execute("DELETE FROM devices WHERE id = ?1", [public_id])?)
+        })?;
+        Ok(removed > 0)
+    }
+
+    /// End the device that presented this token, if it still exists.
+    pub fn revoke_device_by_token(&self, token: &str) -> Result<bool> {
+        let hash = sha256_hex(token);
+        let removed = self.db.with_write(|connection| {
+            Ok(connection.execute("DELETE FROM devices WHERE token_hash = ?1", [hash])?)
+        })?;
+        Ok(removed > 0)
+    }
+
+    /// Drop expired devices; called on startup and periodically.
+    pub fn purge_expired_devices(&self) -> Result<usize> {
+        let now = now_secs();
+        self.db.with_write(|connection| {
+            let removed =
+                connection.execute("DELETE FROM devices WHERE expires_at <= ?1", [now])?;
+            Ok(removed)
+        })
+    }
+
     pub fn list_users(&self) -> Result<Vec<User>> {
         self.db.with_read(|connection| {
             let mut statement = connection.prepare(
@@ -518,8 +730,10 @@ impl AccountService {
                     "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
                     params![hash, now, id],
                 )?;
-                // A password change ends every other session of that account.
+                // A password change ends every other session *and* every paired
+                // device of that account; the app must sign in again.
                 connection.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+                connection.execute("DELETE FROM devices WHERE user_id = ?1", [id])?;
             }
             Ok(())
         })?;
@@ -627,6 +841,17 @@ pub fn validate_username(raw: &str) -> Result<String> {
     Ok(username)
 }
 
+/// A paired device has a human label; keep it short and never empty.
+fn clean_device_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let label = if trimmed.is_empty() {
+        "LocalReel app"
+    } else {
+        trimmed
+    };
+    label.chars().take(80).collect()
+}
+
 pub fn validate_password(password: &str) -> Result<()> {
     let length = password.chars().count();
     if length < MIN_PASSWORD_LEN {
@@ -665,11 +890,18 @@ mod tests {
     use super::*;
     use localreel_kernel::migrations::{apply, Migration};
 
-    const TEST_MIGRATIONS: &[Migration] = &[Migration {
-        version: 1,
-        name: "accounts",
-        sql: include_str!("../migrations/0005_accounts.sql"),
-    }];
+    const TEST_MIGRATIONS: &[Migration] = &[
+        Migration {
+            version: 1,
+            name: "accounts",
+            sql: include_str!("../migrations/0005_accounts.sql"),
+        },
+        Migration {
+            version: 2,
+            name: "devices",
+            sql: include_str!("../migrations/0010_devices.sql"),
+        },
+    ];
 
     fn service() -> (AccountService, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -758,6 +990,50 @@ mod tests {
         accounts.end_session(&session.id).unwrap();
         assert!(accounts.session(&session.id).unwrap().is_none());
         assert!(accounts.session("not-a-session").unwrap().is_none());
+    }
+
+    #[test]
+    fn devices_resolve_to_their_user_and_can_be_revoked() {
+        let (accounts, _dir) = service();
+        let owner = accounts.setup_owner("owner", "correct horse").unwrap();
+        let device = accounts
+            .create_device(owner.id, "Pixel", Some("LocalReel Android"))
+            .unwrap();
+
+        assert!(device.token.starts_with("lr1_"));
+        assert_eq!(device.id.len(), 16);
+        let current = accounts.device(&device.token).unwrap().unwrap();
+        assert_eq!(current.user.id, owner.id);
+        assert!(current.csrf.is_empty());
+
+        let listed = accounts.list_devices().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Pixel");
+
+        assert!(accounts.revoke_device(&device.id).unwrap());
+        assert!(accounts.device(&device.token).unwrap().is_none());
+        assert!(!accounts.revoke_device(&device.id).unwrap());
+        assert!(accounts.list_devices().unwrap().is_empty());
+    }
+
+    #[test]
+    fn changing_a_password_ends_paired_devices() {
+        let (accounts, _dir) = service();
+        let owner = accounts.setup_owner("owner", "correct horse").unwrap();
+        let device = accounts.create_device(owner.id, "Pixel", None).unwrap();
+
+        accounts
+            .update_user(
+                owner.id,
+                UserPatch {
+                    password: Some("a new password".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(accounts.device(&device.token).unwrap().is_none());
+        assert!(accounts.list_devices().unwrap().is_empty());
     }
 
     #[test]

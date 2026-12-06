@@ -62,14 +62,23 @@ pub async fn revoke_session(
 ///
 /// The plugin proxy authenticates with the plugin's own token header instead:
 /// a sidecar has no browser session and never should have one.
+///
+/// These are matched **exactly**, not by prefix. `/api/v1/auth/` as a prefix
+/// would also cover `/auth/me` and `/auth/logout`, which meant the former
+/// answered 500 (no session in the extensions) and the latter skipped the CSRF
+/// check. The device-revoke endpoint deliberately sits under `/auth/device/`,
+/// which must stay authenticated.
 const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/health",
-    // The sign-in endpoints, named one by one. `/api/v1/auth/` as a prefix also
-    // covered `/auth/me` and `/auth/logout`, which meant the former answered 500
-    // (no session in the extensions) and the latter skipped the CSRF check.
+    // The sign-in endpoints, named one by one.
     "/api/v1/auth/status",
     "/api/v1/auth/login",
     "/api/v1/auth/setup",
+    "/api/v1/auth/device",
+];
+
+/// Prefixes that carry their own credential or use a separate token check.
+const PUBLIC_PREFIXES: &[&str] = &[
     // A share link is a credential of its own: the token in the path is what
     // authorises the request, and it reaches exactly one item.
     "/api/v1/share/",
@@ -80,6 +89,25 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/plugin-broker/schedule",
     "/api/v1/plugin-broker/blob",
 ];
+
+fn is_public_path(path: &str) -> bool {
+    PUBLIC_PATHS.contains(&path)
+        || PUBLIC_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+}
+
+/// The bearer token a native client presents, if any.
+///
+/// Browsers never send this automatically, so it is not paired with CSRF.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
 
 /// The page's bootstrap answer: who is signed in, and whether first-run setup
 /// is still needed.
@@ -233,6 +261,99 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     clear_session_response()
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeviceCredentials {
+    pub username: String,
+    pub password: String,
+    /// A human label for the console, e.g. "Pixel 9 · LocalReel Android".
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceLoginResponse {
+    pub token: String,
+    pub device_id: String,
+    pub expires_at: i64,
+    pub user: User,
+}
+
+/// Sign in a native client and hand it a bearer token.
+///
+/// This is the device counterpart of [`login`]. It deliberately sets no cookie:
+/// the app stores the token in the platform keystore and sends it in the
+/// `Authorization` header, which also lets its media player authenticate Range
+/// requests without sharing a browser cookie jar.
+pub async fn device_login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<DeviceCredentials>,
+) -> Result<Json<DeviceLoginResponse>, ApiError> {
+    state.login_limiter.check(peer.ip())?;
+    if body.username.len() > 256 || body.password.len() > 4096 {
+        return Err(ApiError::bad_request("credentials are too long"));
+    }
+    let authenticated = account_work(&state, move |accounts| {
+        accounts.authenticate(&body.username, &body.password)
+    })
+    .await?;
+    let Some(user) = authenticated else {
+        state.login_limiter.record_failure(peer.ip());
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid username or password",
+        ));
+    };
+    state.login_limiter.clear(peer.ip());
+    let device = state.accounts.create_device(
+        user.id,
+        body.name.as_deref().unwrap_or("LocalReel app"),
+        agent(&headers),
+    )?;
+    Ok(Json(DeviceLoginResponse {
+        token: device.token,
+        device_id: device.id,
+        expires_at: device.expires_at,
+        user,
+    }))
+}
+
+/// Forget the device that presented this token.
+pub async fn revoke_current_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let Some(token) = bearer_token(&headers) else {
+        return Err(ApiError::bad_request("a device token is required"));
+    };
+    state.accounts.revoke_device_by_token(token)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every paired device. Administrators only.
+pub async fn list_devices(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let devices = state.accounts.list_devices()?;
+    Ok(Json(serde_json::json!({
+        "items": devices,
+        "total": devices.len(),
+    })))
+}
+
+/// Revoke one paired device by its public id. Administrators only.
+pub async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.accounts.revoke_device(&id)? {
+        return Err(ApiError::not_found("device"));
+    }
+    Ok(Json(serde_json::json!({ "revoked": true })))
+}
+
 pub async fn me(Extension(current): Extension<CurrentUser>) -> Json<User> {
     Json(current.user)
 }
@@ -357,10 +478,7 @@ pub async fn authenticate(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if PUBLIC_PATHS
-        .iter()
-        .any(|public| path == *public || path.starts_with(public))
-    {
+    if is_public_path(&path) {
         return next.run(request).await;
     }
 
@@ -370,6 +488,17 @@ pub async fn authenticate(
                 request.extensions_mut().insert(current);
                 return next.run(request).await;
             }
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    }
+
+    if let Some(token) = bearer_token(request.headers()) {
+        match state.accounts.device(token) {
+            Ok(Some(current)) => {
+                request.extensions_mut().insert(current);
+                return next.run(request).await;
+            }
+            Ok(None) => return unauthorized("this device token is invalid or expired"),
             Err(error) => return ApiError::from(error).into_response(),
         }
     }
@@ -424,6 +553,9 @@ pub async fn require_admin(request: Request, next: Next) -> Response {
 fn current_user(state: &AppState, headers: &HeaderMap) -> Option<CurrentUser> {
     if !state.config.auth.require_sign_in {
         return owner_identity(state).ok();
+    }
+    if let Some(token) = bearer_token(headers) {
+        return state.accounts.device(token).ok().flatten();
     }
     let token = cookie(headers, SESSION_COOKIE)?;
     state.accounts.session(&token).ok().flatten()
