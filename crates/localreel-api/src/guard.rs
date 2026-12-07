@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     extract::{Request, State},
@@ -144,16 +144,53 @@ pub async fn loopback_guard(
     (StatusCode::FORBIDDEN, message).into_response()
 }
 
+/// The policy every response carries. `{nonce}` is the slot for an HTML
+/// document's nonce clause; every other response fills it with nothing, so
+/// `style-src` stays at `'self'` for them.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
-    script-src 'self'; style-src 'self'; img-src 'self' data:; \
+    script-src 'self'; style-src 'self'{nonce}; img-src 'self' data:; \
     media-src 'self' blob:; connect-src 'self'; font-src 'self'; \
     object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-/// Add conservative browser security headers to every response. The UI has no
-/// inline scripts/styles and loads everything from the same origin.
+/// Set by [`crate::html`] on a document response to announce the nonce it wrote
+/// into the markup. [`security_headers`] folds it into the policy and removes
+/// it, so it never reaches the browser.
+pub const CSP_NONCE_HEADER: HeaderName = HeaderName::from_static("x-localreel-csp-nonce");
+
+static PLAIN_POLICY: OnceLock<HeaderValue> = OnceLock::new();
+
+/// The policy for one response: with a document's nonce clause, or without.
+pub(crate) fn policy_for(nonce: Option<&str>) -> HeaderValue {
+    match nonce {
+        Some(nonce) => build_policy(nonce),
+        None => PLAIN_POLICY.get_or_init(|| build_policy("")).clone(),
+    }
+}
+
+fn build_policy(nonce: &str) -> HeaderValue {
+    let clause = if nonce.is_empty() {
+        String::new()
+    } else {
+        format!(" 'nonce-{nonce}'")
+    };
+    HeaderValue::try_from(CONTENT_SECURITY_POLICY.replace("{nonce}", &clause))
+        .expect("the CSP template and a base64 nonce are header-safe")
+}
+
+/// Add conservative browser security headers to every response.
+///
+/// The UI loads its scripts, styles, fonts and images from the same origin. Its
+/// own markup carries no inline styles, but the component libraries it runs do
+/// insert `<style>` elements at runtime, so a document response announces a
+/// nonce and this middleware allows exactly that nonce — no more.
 pub async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    let nonce = headers
+        .get(CSP_NONCE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    headers.remove(CSP_NONCE_HEADER);
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -168,7 +205,7 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
     );
     headers.insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        policy_for(nonce.as_deref()),
     );
     headers.insert(
         HeaderName::from_static("permissions-policy"),

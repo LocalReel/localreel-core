@@ -6,10 +6,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
-        Html, IntoResponse, Response,
+        IntoResponse, Response,
     },
     routing::{delete, get, patch, post, put},
     Extension, Json, Router,
@@ -289,8 +289,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn embedded_index() -> Response {
     match crate::web::index() {
-        Some((bytes, mime)) => bytes_response(bytes, mime, "no-cache"),
-        None => Html(INDEX_HTML).into_response(),
+        Some((bytes, _)) => crate::html::document_bytes(bytes),
+        None => crate::html::document(INDEX_HTML),
     }
 }
 
@@ -374,11 +374,11 @@ fn bytes_response(bytes: &'static [u8], mime: String, cache: &'static str) -> Re
 async fn index(State(state): State<Arc<AppState>>) -> Response {
     if let Some(web_dir) = state.config.resolved_web_dir() {
         match tokio::fs::read_to_string(web_dir.join("index.html")).await {
-            Ok(html) => return Html(html).into_response(),
+            Ok(html) => return crate::html::document(&html),
             Err(error) => tracing::warn!("failed to read web index: {error}"),
         }
     }
-    Html(INDEX_HTML).into_response()
+    crate::html::document(INDEX_HTML)
 }
 
 /// Serve the SPA shell for client-side routes so a refresh does not 404.
@@ -402,15 +402,11 @@ async fn spa_fallback(
     if !wants_html {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let mut response = if crate::web::is_embedded() {
+    if crate::web::is_embedded() {
         embedded_index().await
     } else {
         index(State(state)).await
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -3960,7 +3956,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{HeaderValue, Request};
     use localreel_kernel::config::Config;
     use localreel_kernel::db::Database;
     use localreel_kernel::events::EventBus;
@@ -4321,13 +4317,51 @@ mod tests {
         assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
         assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
-        assert!(headers
+        let policy = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("default-src 'self'"));
+        // Only documents announce a nonce; a JSON response keeps the policy
+        // narrow enough that no style can be created at all.
+        assert!(!policy.contains("nonce-"), "{policy}");
+        assert!(headers.get("permissions-policy").is_some());
+    }
+
+    /// Every document response mints its own nonce, so a nonce captured from a
+    /// cached page is worthless to an injected script.
+    #[tokio::test]
+    async fn each_document_response_carries_a_fresh_nonce() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path()));
+        let first = app.clone().oneshot(request("/")).await.unwrap();
+        let second = app.oneshot(request("/")).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        for response in [&first, &second] {
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert!(response.headers().get("x-localreel-csp-nonce").is_none());
+        }
+        let first = first
+            .headers()
             .get("content-security-policy")
             .unwrap()
             .to_str()
             .unwrap()
-            .contains("default-src 'self'"));
-        assert!(headers.get("permissions-policy").is_some());
+            .to_owned();
+        let second = second
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(first.contains("style-src 'self' 'nonce-"), "{first}");
+        assert_ne!(first, second);
     }
 
     #[tokio::test]
@@ -4518,8 +4552,16 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "no-cache"
+            "no-store"
         );
+        let policy = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("style-src 'self' 'nonce-"), "{policy}");
+        assert!(response.headers().get("x-localreel-csp-nonce").is_none());
         assert!(response
             .headers()
             .get(header::CONTENT_TYPE)

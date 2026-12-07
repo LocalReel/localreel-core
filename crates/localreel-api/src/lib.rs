@@ -8,6 +8,7 @@ pub mod audit_guard;
 pub mod auth;
 pub mod error;
 pub mod guard;
+pub mod html;
 pub mod rate;
 pub mod routes;
 pub mod shares;
