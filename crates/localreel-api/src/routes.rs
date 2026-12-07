@@ -91,6 +91,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/media", get(list_media))
         .route("/api/v1/feed", get(feed))
         .route("/api/v1/series", get(list_series))
+        .route("/api/v1/collections", get(list_collections))
         .route("/api/v1/series/:id", get(series_detail))
         .route("/api/v1/search", get(search_media))
         .route("/api/v1/media/:id", get(get_media))
@@ -192,6 +193,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             delete(delete_plugin_schedule),
         )
         .route("/api/v1/catalog/drafts", get(list_catalog_drafts))
+        .route("/api/v1/admin/collections", get(list_admin_collections))
+        .route(
+            "/api/v1/admin/collections/:id",
+            delete(delete_admin_collection).patch(patch_admin_collection),
+        )
         .route("/api/v1/plugins/:id/blobs", get(list_plugin_blobs))
         .route("/api/v1/metadata", get(metadata_status))
         .route("/api/v1/metadata/match", post(match_metadata))
@@ -781,7 +787,10 @@ async fn plugin_broker_fs(
 
 #[derive(Debug, Deserialize)]
 struct CatalogWritePayload {
+    #[serde(default)]
     items: Vec<serde_json::Value>,
+    #[serde(default)]
+    collections: Vec<serde_json::Value>,
 }
 
 /// Host-mediated `catalog.write(draft)`: validate and stage, never publish.
@@ -802,7 +811,14 @@ async fn plugin_broker_catalog(
         ));
     }
     let written = state.plugins.catalog_write(token, payload.items)?;
-    Ok(Json(serde_json::json!({ "written": written })))
+    let collections = if payload.collections.is_empty() {
+        0
+    } else {
+        state.plugins.collections_write(token, payload.collections)?
+    };
+    Ok(Json(
+        serde_json::json!({ "written": written, "collections": collections }),
+    ))
 }
 
 async fn list_plugin_schedules(
@@ -854,6 +870,97 @@ async fn delete_plugin_schedule(
         "version": version,
         "deleted": deleted,
     })))
+}
+
+/// Category shelves proposed by plugins; only enabled rows reach the consumer.
+async fn list_collections(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let store = state.plugins.catalog().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the catalog store is not available",
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({ "collections": store.collections(true)? }),
+    ))
+}
+
+async fn list_admin_collections(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if current.user.role != localreel_media::Role::Admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "administrators only",
+        ));
+    }
+    let store = state.plugins.catalog().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the catalog store is not available",
+        )
+    })?;
+    Ok(Json(
+        serde_json::json!({ "collections": store.collections(false)? }),
+    ))
+}
+
+async fn delete_admin_collection(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if current.user.role != localreel_media::Role::Admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "administrators only",
+        ));
+    }
+    let store = state.plugins.catalog().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the catalog store is not available",
+        )
+    })?;
+    let removed = store.delete_collection(&id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CollectionEnabledPayload {
+    enabled: bool,
+}
+
+async fn patch_admin_collection(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Extension(current): Extension<CurrentUser>,
+    Json(payload): Json<CollectionEnabledPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if current.user.role != localreel_media::Role::Admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "administrators only",
+        ));
+    }
+    let store = state.plugins.catalog().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "the catalog store is not available",
+        )
+    })?;
+    let changed = store.set_collection_enabled(&id, payload.enabled)?;
+    Ok(Json(serde_json::json!({ "ok": true, "changed": changed })))
 }
 
 /// Drafts staged by plugins, for the eventual CMS review screen.
@@ -2911,11 +3018,28 @@ struct SeriesPage {
 }
 
 /// Shows grouped from the flat media list, newest activity first.
+#[derive(Debug, Deserialize)]
+struct SeriesQuery {
+    collection: Option<String>,
+}
+
 async fn list_series(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
+    Query(query): Query<SeriesQuery>,
 ) -> Result<Json<SeriesPage>, ApiError> {
-    let items = state.media.list_series(current.user.id)?;
+    let mut items = state.media.list_series(current.user.id)?;
+    if let Some(id) = query.collection.filter(|id| !id.trim().is_empty()) {
+        let store = state.plugins.catalog().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the catalog store is not available",
+            )
+        })?;
+        let keys = store.collection_series(&id)?;
+        items.retain(|series| keys.contains(&series.key));
+    }
     let total = items.len() as i64;
     Ok(Json(SeriesPage { items, total }))
 }

@@ -1210,6 +1210,35 @@ impl PluginHost {
         self.catalog_write_for(&plugin_id, &version, items)
     }
 
+    /// Category shelves ride the same `catalog.write` grant as drafts: a plugin
+    /// proposes collections of series keys it can already see, never the rows
+    /// the consumer browses.
+    pub fn collections_write(&self, token: &str, collections: Vec<Value>) -> Result<usize> {
+        let runtime = self
+            .authenticate(token)
+            .ok_or_else(|| KernelError::PermissionDenied("unknown plugin token".to_string()))?;
+        let (plugin_id, version) = {
+            let manifest = runtime.manifest();
+            (manifest.id.clone(), manifest.version.clone())
+        };
+        let granted = self
+            .grants()
+            .map(|grants| grants.active(&plugin_id, &version))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .any(|grant| grant.capability == "catalog.write");
+        if !granted {
+            return Err(KernelError::PermissionDenied(
+                "catalog.write is not granted for this plugin version".to_string(),
+            ));
+        }
+        let store = self.shared.catalog.as_ref().ok_or_else(|| {
+            KernelError::StorageUnavailable("the catalog store is unavailable".to_string())
+        })?;
+        store.upsert_collections(&plugin_id, &version, &collections)
+    }
+
     fn catalog_write_for(
         &self,
         plugin_id: &str,

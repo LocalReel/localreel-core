@@ -1,4 +1,4 @@
-//! Host-side staging for `catalog.write(draft)`.
+﻿//! Host-side staging for `catalog.write(draft)`.
 //!
 //! A collector submits normalized titles; the host validates them, stores the
 //! draft and keeps the original JSON. Publishing into the final CMS tables is a
@@ -53,6 +53,37 @@ pub struct CatalogDraft {
     pub remote_id: String,
     pub title: Value,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CollectionInput {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub order: i64,
+    #[serde(default)]
+    pub series_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionSummary {
+    /// Stable, globally unique id: `<plugin_id>:<collection_id>`.
+    pub id: String,
+    pub plugin_id: String,
+    pub title: String,
+    pub order: i64,
+    pub count: i64,
+    pub enabled: bool,
+}
+
+const MAX_COLLECTIONS: usize = 50;
+const MAX_COLLECTION_ITEMS: usize = 5000;
+const MAX_COLLECTION_TITLE: usize = 80;
+const MAX_COLLECTION_ID: usize = 64;
+
+fn collection_parts(id: &str) -> Option<(&str, &str)> {
+    id.split_once(':')
+        .filter(|(plugin, local)| !plugin.is_empty() && !local.is_empty())
 }
 
 #[derive(Clone)]
@@ -195,6 +226,173 @@ impl CatalogDraftStore {
                 .optional()?)
         })
     }
+    /// Replace the plugin's collection shelves in one transaction. An invalid
+    /// collection rejects the whole batch, leaving the previous shelves intact.
+    pub fn upsert_collections(
+        &self,
+        plugin_id: &str,
+        _version: &str,
+        items: &[Value],
+    ) -> Result<usize> {
+        if items.len() > MAX_COLLECTIONS {
+            return Err(KernelError::InvalidInput(format!(
+                "collections accepts at most {MAX_COLLECTIONS} entries per run"
+            )));
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        for value in items {
+            let collection: CollectionInput = serde_json::from_value(value.clone())
+                .map_err(|error| {
+                    KernelError::InvalidInput(format!("collection is invalid: {error}"))
+                })?;
+            require_text(&collection.id, "collection id", MAX_COLLECTION_ID)?;
+            if !collection
+                .id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            {
+                return Err(KernelError::InvalidInput(
+                    "collection id may only contain letters, digits, '-' and '_'".into(),
+                ));
+            }
+            require_text(&collection.title, "collection title", MAX_COLLECTION_TITLE)?;
+            if collection.series_keys.len() > MAX_COLLECTION_ITEMS {
+                return Err(KernelError::InvalidInput(format!(
+                    "a collection may list at most {MAX_COLLECTION_ITEMS} series"
+                )));
+            }
+            for key in &collection.series_keys {
+                require_text(key, "series key", MAX_NAME)?;
+            }
+            parsed.push(collection);
+        }
+        let at = now_secs();
+        self.db.with_write(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            for collection in &parsed {
+                transaction.execute(
+                    "INSERT INTO plugin_collections
+                         (plugin_id, collection_id, title, sort_order, enabled, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                     ON CONFLICT(plugin_id, collection_id) DO UPDATE SET
+                         title = excluded.title,
+                         sort_order = excluded.sort_order,
+                         updated_at = excluded.updated_at",
+                    params![
+                        plugin_id,
+                        collection.id,
+                        collection.title.trim(),
+                        collection.order,
+                        at
+                    ],
+                )?;
+                transaction.execute(
+                    "DELETE FROM plugin_collection_items
+                     WHERE plugin_id = ?1 AND collection_id = ?2",
+                    params![plugin_id, collection.id],
+                )?;
+                for (position, key) in collection.series_keys.iter().enumerate() {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO plugin_collection_items
+                             (plugin_id, collection_id, series_key, position)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![plugin_id, collection.id, key, position as i64],
+                    )?;
+                }
+            }
+            transaction.commit()?;
+            Ok(parsed.len())
+        })
+    }
+
+    pub fn collections(&self, enabled_only: bool) -> Result<Vec<CollectionSummary>> {
+        self.db.with_read(|connection| {
+            let sql = if enabled_only {
+                "SELECT c.plugin_id, c.collection_id, c.title, c.sort_order,
+                        (SELECT COUNT(*) FROM plugin_collection_items i
+                          WHERE i.plugin_id = c.plugin_id AND i.collection_id = c.collection_id),
+                        c.enabled
+                 FROM plugin_collections c
+                 WHERE c.enabled = 1
+                 ORDER BY c.sort_order, c.title"
+            } else {
+                "SELECT c.plugin_id, c.collection_id, c.title, c.sort_order,
+                        (SELECT COUNT(*) FROM plugin_collection_items i
+                          WHERE i.plugin_id = c.plugin_id AND i.collection_id = c.collection_id),
+                        c.enabled
+                 FROM plugin_collections c
+                 ORDER BY c.plugin_id, c.sort_order, c.title"
+            };
+            let mut statement = connection.prepare(sql)?;
+            let rows = statement.query_map([], |row| {
+                let plugin_id: String = row.get(0)?;
+                let collection_id: String = row.get(1)?;
+                Ok(CollectionSummary {
+                    id: format!("{plugin_id}:{collection_id}"),
+                    plugin_id,
+                    title: row.get(2)?,
+                    order: row.get(3)?,
+                    count: row.get(4)?,
+                    enabled: row.get::<_, i64>(5)? != 0,
+                })
+            })?;
+            let mut collections = Vec::new();
+            for row in rows {
+                collections.push(row?);
+            }
+            Ok(collections)
+        })
+    }
+
+    pub fn collection_series(&self, id: &str) -> Result<Vec<String>> {
+        let (plugin_id, collection_id) = collection_parts(id).ok_or_else(|| {
+            KernelError::InvalidInput("collection id must be '<plugin>:<id>'".into())
+        })?;
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT series_key FROM plugin_collection_items
+                 WHERE plugin_id = ?1 AND collection_id = ?2
+                 ORDER BY position",
+            )?;
+            let rows = statement.query_map(params![plugin_id, collection_id], |row| row.get(0))?;
+            let mut keys = Vec::new();
+            for row in rows {
+                keys.push(row?);
+            }
+            Ok(keys)
+        })
+    }
+
+    pub fn delete_collection(&self, id: &str) -> Result<bool> {
+        let (plugin_id, collection_id) = collection_parts(id).ok_or_else(|| {
+            KernelError::InvalidInput("collection id must be '<plugin>:<id>'".into())
+        })?;
+        self.db.with_write(|connection| {
+            connection.execute(
+                "DELETE FROM plugin_collection_items WHERE plugin_id = ?1 AND collection_id = ?2",
+                params![plugin_id, collection_id],
+            )?;
+            let removed = connection.execute(
+                "DELETE FROM plugin_collections WHERE plugin_id = ?1 AND collection_id = ?2",
+                params![plugin_id, collection_id],
+            )?;
+            Ok(removed > 0)
+        })
+    }
+
+    pub fn set_collection_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let (plugin_id, collection_id) = collection_parts(id).ok_or_else(|| {
+            KernelError::InvalidInput("collection id must be '<plugin>:<id>'".into())
+        })?;
+        self.db.with_write(|connection| {
+            let changed = connection.execute(
+                "UPDATE plugin_collections SET enabled = ?3
+                 WHERE plugin_id = ?1 AND collection_id = ?2",
+                params![plugin_id, collection_id, if enabled { 1 } else { 0 }],
+            )?;
+            Ok(changed > 0)
+        })
+    }
 }
 
 fn draft_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogDraft> {
@@ -289,12 +487,12 @@ mod tests {
     fn title(remote_id: &str) -> Value {
         json!({
             "remote_id": remote_id,
-            "name": "示例影片",
+            "name": "绀轰緥褰辩墖",
             "lines": [{
-                "source_tag": "量子",
+                "source_tag": "閲忓瓙",
                 "episodes": [{
                     "index": 1,
-                    "name": "正片",
+                    "name": "姝ｇ墖",
                     "play_url": "https://cdn.example/1.m3u8"
                 }]
             }]
@@ -318,7 +516,7 @@ mod tests {
         assert_eq!(store.count(Some("collector")).unwrap(), 2);
         let drafts = store.list(Some("collector"), 10).unwrap();
         assert_eq!(drafts.len(), 2);
-        assert_eq!(drafts[0].title["name"], "示例影片");
+        assert_eq!(drafts[0].title["name"], "绀轰緥褰辩墖");
     }
 
     #[test]
@@ -354,4 +552,51 @@ mod tests {
         let items: Vec<Value> = (0..2001).map(|index| title(&index.to_string())).collect();
         assert!(store.upsert("collector", "0.1.0", &items).is_err());
     }
+
+    #[test]
+    fn collections_are_validated_listed_and_removable() {
+        let (_dir, store) = store();
+        let batch = vec![json!({
+            "id": "romance",
+            "title": "Romance",
+            "order": 10,
+            "series_keys": ["alpha", "beta"]
+        })];
+        assert_eq!(
+            store.upsert_collections("collector", "0.1.0", &batch).unwrap(),
+            1
+        );
+
+        let enabled = store.collections(true).unwrap();
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].id, "collector:romance");
+        assert_eq!(enabled[0].count, 2);
+        assert_eq!(
+            store.collection_series("collector:romance").unwrap(),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+
+        assert!(store.set_collection_enabled("collector:romance", false).unwrap());
+        assert!(store.collections(true).unwrap().is_empty());
+        assert_eq!(store.collections(false).unwrap().len(), 1);
+
+        assert!(store.delete_collection("collector:romance").unwrap());
+        assert!(store.collections(false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bad_collection_rejects_the_whole_batch() {
+        let (_dir, store) = store();
+        let good = json!({
+            "id": "good",
+            "title": "Good",
+            "series_keys": ["alpha"]
+        });
+        let bad = json!({ "id": "has spaces", "title": "Bad", "series_keys": [] });
+        assert!(store
+            .upsert_collections("collector", "0.1.0", &[good, bad])
+            .is_err());
+        assert!(store.collections(false).unwrap().is_empty());
+    }
 }
+

@@ -102,6 +102,11 @@ pub fn migrations() -> &'static [Migration] {
             name: "plugin_verification_anchors",
             sql: include_str!("../migrations/0009_plugin_verification_anchors.sql"),
         },
+        Migration {
+            version: 10,
+            name: "plugin_collections",
+            sql: include_str!("../migrations/0010_plugin_collections.sql"),
+        },
     ]
 }
 
