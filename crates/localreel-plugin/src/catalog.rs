@@ -1,4 +1,4 @@
-﻿//! Host-side staging for `catalog.write(draft)`.
+//! Host-side staging for `catalog.write(draft)`.
 //!
 //! A collector submits normalized titles; the host validates them, stores the
 //! draft and keeps the original JSON. Publishing into the final CMS tables is a
@@ -241,8 +241,8 @@ impl CatalogDraftStore {
         }
         let mut parsed = Vec::with_capacity(items.len());
         for value in items {
-            let collection: CollectionInput = serde_json::from_value(value.clone())
-                .map_err(|error| {
+            let collection: CollectionInput =
+                serde_json::from_value(value.clone()).map_err(|error| {
                     KernelError::InvalidInput(format!("collection is invalid: {error}"))
                 })?;
             require_text(&collection.id, "collection id", MAX_COLLECTION_ID)?;
@@ -563,7 +563,9 @@ mod tests {
             "series_keys": ["alpha", "beta"]
         })];
         assert_eq!(
-            store.upsert_collections("collector", "0.1.0", &batch).unwrap(),
+            store
+                .upsert_collections("collector", "0.1.0", &batch)
+                .unwrap(),
             1
         );
 
@@ -576,7 +578,9 @@ mod tests {
             vec!["alpha".to_string(), "beta".to_string()]
         );
 
-        assert!(store.set_collection_enabled("collector:romance", false).unwrap());
+        assert!(store
+            .set_collection_enabled("collector:romance", false)
+            .unwrap());
         assert!(store.collections(true).unwrap().is_empty());
         assert_eq!(store.collections(false).unwrap().len(), 1);
 
@@ -599,4 +603,3 @@ mod tests {
         assert!(store.collections(false).unwrap().is_empty());
     }
 }
-

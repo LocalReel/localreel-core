@@ -814,7 +814,9 @@ async fn plugin_broker_catalog(
     let collections = if payload.collections.is_empty() {
         0
     } else {
-        state.plugins.collections_write(token, payload.collections)?
+        state
+            .plugins
+            .collections_write(token, payload.collections)?
     };
     Ok(Json(
         serde_json::json!({ "written": written, "collections": collections }),
