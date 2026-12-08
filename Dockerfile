@@ -8,6 +8,11 @@ FROM node:22-bookworm-slim AS web-build
 WORKDIR /web
 COPY --from=web package.json package-lock.json tsconfig.json vite.config.ts index.html ./
 COPY --from=web src ./src
+# The design tokens, faces and Tailwind theme mapping are vendored from
+# `localreel-design` into `vendor/design/`, and `src/styles/tailwind.css`
+# imports them from outside `src/`. Copying only `src` builds everywhere except
+# in a container, where the resolver has nowhere to look.
+COPY --from=web vendor ./vendor
 RUN npm ci
 RUN npm run build
 
