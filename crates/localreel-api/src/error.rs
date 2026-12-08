@@ -45,12 +45,20 @@ pub fn debug_logging_enabled() -> bool {
 /// `message` is always safe to show; `detail` carries internal diagnostics (an
 /// ffmpeg stderr tail, a local path) and is only serialized when the request is
 /// allowed to see it — see [`reveal_detail`].
+///
+/// `message_key` is what makes the message translatable. `message` stays the
+/// English sentence, because that is what logs, curl and the release notes read;
+/// a client that knows the key renders its own language and never shows the
+/// English one. Errors without a key are the ones whose prose *is* the
+/// diagnostic (an ffmpeg stderr tail, a plugin's complaint) and are shown as is.
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
     detail: Option<String>,
+    message_key: Option<&'static str>,
+    params: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -60,7 +68,25 @@ impl ApiError {
             code,
             message: message.into(),
             detail: None,
+            message_key: None,
+            params: None,
         }
+    }
+
+    /// The same error, with the client-side message key and its placeholders.
+    ///
+    /// The key is a contract in the shape `<namespace>.<name>`, for example
+    /// `apiError.sourceMissing`. A client that knows the key shows its own
+    /// words; one that does not falls back to `message`.
+    pub fn with_message_key(mut self, key: &'static str) -> Self {
+        self.message_key = Some(key);
+        self
+    }
+
+    /// Placeholders for the message key, named as the dictionaries name them.
+    pub fn with_message_params(mut self, params: serde_json::Value) -> Self {
+        self.params = Some(params);
+        self
     }
 
     /// Attach diagnostics that only administrators may receive.
@@ -149,6 +175,17 @@ impl From<KernelError> for ApiError {
             code,
             message: error.public_message(),
             detail: error.diagnostic_detail().map(str::to_string),
+            // Account validation is the one place the server already knows which
+            // field a message is about, so those few codes carry a translation.
+            message_key: match code {
+                "username_length" => Some("api.error.username_length"),
+                "username_start" => Some("api.error.username_start"),
+                "username_chars" => Some("api.error.username_chars"),
+                "password_short" => Some("api.error.password_short"),
+                "password_long" => Some("api.error.password_long"),
+                _ => None,
+            },
+            params: None,
         }
     }
 }
@@ -159,6 +196,12 @@ impl IntoResponse for ApiError {
             "code": self.code,
             "message": self.message,
         });
+        if let Some(key) = self.message_key {
+            error["message_key"] = json!(key);
+            if let Some(params) = self.params {
+                error["params"] = params;
+            }
+        }
         if let Some(detail) = self.detail.as_deref().filter(|_| reveal_detail()) {
             error["detail"] = json!(detail);
         }
@@ -175,6 +218,22 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The client cannot translate a sentence it only has in English, so an
+    /// error that knows its own name has to say it.
+    #[tokio::test]
+    async fn a_keyed_error_carries_the_message_key_for_the_client() {
+        let keyed = ApiError::conflict("the owner account is already configured")
+            .with_message_key("api.error.setup_done");
+        let body = body_of(keyed.into_response()).await;
+        assert_eq!(body["error"]["message_key"], "api.error.setup_done");
+        // The English sentence stays: logs, curl and the release notes read it.
+        assert_eq!(body["error"]["message"], "the owner account is already configured");
+
+        // An error without a key says nothing rather than an empty string.
+        let plain = body_of(ApiError::bad_request("something specific").into_response()).await;
+        assert!(plain["error"].get("message_key").is_none());
     }
 
     fn failing() -> ApiError {
