@@ -428,6 +428,13 @@ impl MediaService {
         Ok(report)
     }
 
+    /// Unfiltered dump of the `media` table, tests only.
+    ///
+    /// It deliberately ignores archived sources — it is the raw row count, not a
+    /// library listing. Anything a browser reads goes through
+    /// [`Self::list_media_page`], [`Self::list_series`] or [`Self::feed`], which
+    /// hide archived sources because removing a source must take its media off
+    /// the screen even though the rows stay.
     pub fn list_media(&self, limit: i64, offset: i64) -> Result<Vec<Media>> {
         let limit = limit.clamp(1, 500);
         let offset = offset.max(0);
@@ -546,7 +553,8 @@ impl MediaService {
                         m.thumbnail_path, m.updated_at, s.position, s.duration, s.updated_at
                  FROM media m
                  LEFT JOIN media_state s ON s.media_id = m.id AND s.user_id = ?1
-                 WHERE m.series_key IS NOT NULL",
+                 WHERE m.series_key IS NOT NULL
+                   AND m.source_id IN (SELECT id FROM sources WHERE archived_at IS NULL)",
             )?;
             let rows = statement.query_map([user_id], |row| {
                 Ok(SeriesEpisode {
@@ -591,6 +599,7 @@ impl MediaService {
                         updated_at, series_key, series_title, episode
                  FROM media
                  WHERE series_key = ?1
+                   AND source_id IN (SELECT id FROM sources WHERE archived_at IS NULL)
                  ORDER BY episode IS NULL, episode, id",
             )?;
             let rows = statement.query_map([&summary.key], row_to_media)?;
@@ -2317,6 +2326,70 @@ mod tests {
         let report = service.gc_transcode_cache(&transcode_dir, 0, 0, 0).unwrap();
         assert_eq!(report.removed, 0);
         assert!(outside.is_file());
+    }
+
+    /// Removing a source keeps its media rows — that is what "archived" means,
+    /// and it is why the files can come back. Everything a browser reads has to
+    /// hide them all the same, or the folder you removed is still on screen.
+    #[test]
+    fn archiving_a_source_takes_its_show_out_of_the_browser() {
+        let (dir, service) = setup();
+        let source_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = service.add_source(source_dir.to_str().unwrap()).unwrap();
+
+        let first = insert_media(&service, source.id, "show-ep-1");
+        let second = insert_media(&service, source.id, "show-ep-2");
+        for (id, episode) in [(first, 1_i64), (second, 2)] {
+            service
+                .db
+                .with_write(|connection| {
+                    connection.execute(
+                        "UPDATE media SET series_key = 'demo-show',
+                             series_title = 'Demo Show', episode = ?2 WHERE id = ?1",
+                        params![id, episode],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let listed = service.list_series(1).unwrap();
+        assert_eq!(listed.len(), 1);
+        let show_id = listed[0].id.clone();
+        assert_eq!(
+            service
+                .series_detail(1, &show_id)
+                .unwrap()
+                .expect("the live show resolves")
+                .1
+                .len(),
+            2
+        );
+
+        let thumbnails = dir.path().join("thumbnails");
+        let transcodes = dir.path().join("transcodes");
+        std::fs::create_dir_all(&thumbnails).unwrap();
+        std::fs::create_dir_all(&transcodes).unwrap();
+        let report = service
+            .delete_source(source.id, false, false, &thumbnails, &transcodes)
+            .unwrap();
+        assert!(report.archived, "removing a source with media archives it");
+        assert_eq!(report.media_count, 2, "the rows are kept, not deleted");
+
+        assert!(
+            service.list_series(1).unwrap().is_empty(),
+            "an archived source's show is still listed"
+        );
+        assert!(
+            service.series_detail(1, &show_id).unwrap().is_none(),
+            "an archived source's show still resolves by id"
+        );
+
+        // Restoring the source brings the show back: archiving has to be
+        // reversible, which is the reason the rows are kept at all.
+        service.set_source_archived(source.id, false).unwrap();
+        assert_eq!(service.list_series(1).unwrap().len(), 1);
     }
 
     #[test]
