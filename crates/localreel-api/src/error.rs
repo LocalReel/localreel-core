@@ -183,10 +183,37 @@ impl From<KernelError> for ApiError {
                 "username_chars" => Some("api.error.username_chars"),
                 "password_short" => Some("api.error.password_short"),
                 "password_long" => Some("api.error.password_long"),
-                _ => None,
+                _ => {
+                    let message = error.public_message();
+                    invalid_input_key(&message)
+                }
             },
             params: None,
         }
+    }
+}
+
+/// Keys for the kernel's own validation sentences.
+///
+/// These arrive as `InvalidInput` with prose and a shared code, and they are the
+/// ones a person meets while adding a folder to the library.
+fn invalid_input_key(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    // `public_message` prefixes validation failures, so the sentence a person
+    // reads starts after the colon rather than at the beginning of the string.
+    let lower = lower
+        .strip_prefix("invalid input: ")
+        .unwrap_or(lower.as_str());
+    if lower.starts_with("source does not exist") || lower.starts_with("new source does not exist") {
+        Some("api.error.source_missing")
+    } else if lower.starts_with("source is not a directory")
+        || lower.starts_with("new source is not a directory")
+    {
+        Some("api.error.source_not_directory")
+    } else if lower.starts_with("no storage provider registered") {
+        Some("api.error.source_kind_unknown")
+    } else {
+        None
     }
 }
 
