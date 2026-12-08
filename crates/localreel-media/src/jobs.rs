@@ -303,7 +303,20 @@ impl JobHandler for ProbeMediaHandler {
         }
 
         context.report_progress(0.1, Some("ffprobe"));
-        let probe = self.0.media_ops.probe(&input, &context.cancel_flag())?;
+        let probe = match self.0.media_ops.probe(&input, &context.cancel_flag()) {
+            Ok(probe) => probe,
+            Err(error) => {
+                // A file that ffprobe cannot read is not a movie. Leaving the
+                // row alone put an item with no duration and no thumbnail in the
+                // library, which then failed to play with nothing to explain it.
+                // A cancelled probe proves nothing about the file, so it is not
+                // marked.
+                if !context.cancel_flag().load(std::sync::atomic::Ordering::Relaxed) {
+                    service.mark_unreadable(media.id)?;
+                }
+                return Err(error);
+            }
+        };
         if !service.apply_probe_for_media(&media, &probe)? {
             if let Some(current) = service
                 .get_media(media.id)?

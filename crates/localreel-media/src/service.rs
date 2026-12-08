@@ -808,6 +808,29 @@ impl MediaService {
         })
     }
 
+    /// Mark a row as unreadable, the same way a scan marks a vanished file.
+    ///
+    /// A file can pass the extension check, exist on disk, and still be
+    /// something ffprobe cannot read: a truncated download, a `.mp4` that is
+    /// really an HTML error page, a zero-byte placeholder. Without this the row
+    /// stayed in the library as an item with no duration that could not be
+    /// played, and the feed offered it like any other.
+    ///
+    /// `missing_at` is the signal the interface already understands: the card
+    /// gets the "missing" badge, the show tile turns to its missing state and
+    /// the player skips it instead of stopping on a black frame.
+    pub fn mark_unreadable(&self, media_id: i64) -> Result<bool> {
+        let now = now_secs();
+        self.db.with_write(|connection| {
+            let changed = connection.execute(
+                "UPDATE media SET missing_at = ?1, updated_at = ?1
+                 WHERE id = ?2 AND missing_at IS NULL",
+                params![now, media_id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn touch_variant(&self, media_id: i64, preset: &str) -> Result<()> {
         self.db.with_write(|connection| {
             connection.execute(
@@ -2326,6 +2349,28 @@ mod tests {
         let report = service.gc_transcode_cache(&transcode_dir, 0, 0, 0).unwrap();
         assert_eq!(report.removed, 0);
         assert!(outside.is_file());
+    }
+
+    /// A file that exists but cannot be read is not a movie, and the library
+    /// must not pretend otherwise.
+    #[test]
+    fn an_unreadable_file_is_marked_missing_instead_of_listed_as_playable() {
+        let (dir, service) = setup();
+        let source_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = service.add_source(source_dir.to_str().unwrap()).unwrap();
+        let media_id = insert_media(&service, source.id, "not-really-a-video");
+
+        let before = service.get_media(media_id).unwrap().unwrap();
+        assert!(before.missing_at.is_none());
+
+        assert!(service.mark_unreadable(media_id).unwrap());
+        let after = service.get_media(media_id).unwrap().unwrap();
+        assert!(after.missing_at.is_some(), "an unreadable file stays usable");
+
+        // The job may run more than once for one row; a second failure must not
+        // keep rewriting the timestamp.
+        assert!(!service.mark_unreadable(media_id).unwrap());
     }
 
     /// Removing a source keeps its media rows — that is what "archived" means,
