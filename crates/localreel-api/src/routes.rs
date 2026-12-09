@@ -227,6 +227,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             patch(auth::update_user).delete(auth::delete_user),
         )
         .route("/api/v1/pairing", post(create_pairing))
+        // The library as the person filed it: one row per folder.
+        .route("/api/v1/library/folders", get(library_folders))
         .route("/api/v1/admin/sessions", get(auth::list_sessions))
         .route(
             "/api/v1/admin/sessions/:id/revoke",
@@ -3957,6 +3959,32 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+
+/// The library by folder, with the size of each and of the whole.
+///
+/// `series_key` was a guess at how a library was organised, and it powered a
+/// "short drama" tab that was wrong whenever the guess was. Folders are the
+/// structure the person actually made, so this is the one to navigate by.
+async fn library_folders(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (folders, clips, seconds) = state.media.library_folders(current.user.id)?;
+    let folders: Vec<serde_json::Value> = folders
+        .into_iter()
+        .map(|folder| {
+            serde_json::json!({
+                "path": folder.path,
+                "count": folder.count,
+                "duration": folder.duration,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "folders": folders,
+        "total": { "clips": clips, "duration": seconds },
+    })))
+}
 #[derive(Debug, Deserialize)]
 struct PairRequest {
     code: String,

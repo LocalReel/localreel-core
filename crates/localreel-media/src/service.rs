@@ -663,6 +663,61 @@ impl MediaService {
         })
     }
 
+    /// The library, grouped by the folder each file sits in.
+    ///
+    /// The grouping used to be `series_key`, guessed from filenames, and it was
+    /// offered as a "short drama" tab. Nobody organised their library that way:
+    /// they made folders. This walks up from each file to the directory below the
+    /// source root, so the answer is the structure the person built.
+    ///
+    /// Returns `(folders sorted by count, total clips, total seconds)`.
+    pub fn library_folders(&self, _user_id: i64) -> Result<(Vec<LibraryFolder>, i64, f64)> {
+        self.db.with_read(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT src.uri, m.canonical_path, COALESCE(m.duration, 0.0)
+                 FROM media m
+                 JOIN sources src ON src.id = m.source_id
+                 WHERE src.archived_at IS NULL AND m.missing_at IS NULL",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?;
+
+            let mut totals: HashMap<String, (i64, f64)> = HashMap::new();
+            let mut all_clips = 0i64;
+            let mut all_seconds = 0.0f64;
+            for row in rows {
+                let (root, path, duration) = row?;
+                all_clips += 1;
+                all_seconds += duration;
+                let key = folder_of(&root, &path);
+                let entry = totals.entry(key).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += duration;
+            }
+
+            let mut folders: Vec<LibraryFolder> = totals
+                .into_iter()
+                .map(|(path, (count, duration))| LibraryFolder {
+                    path,
+                    count,
+                    duration,
+                })
+                .collect();
+            // Biggest first; the order a person would scan.
+            folders.sort_by(|left, right| {
+                right
+                    .count
+                    .cmp(&left.count)
+                    .then_with(|| left.path.cmp(&right.path))
+            });
+            Ok((folders, all_clips, all_seconds))
+        })
+    }
     /// Atomically publish probe metadata and tracks only for the input version
     /// that was actually probed. Size + mtime is deliberately a weak fingerprint.
     pub fn apply_probe_for_media(&self, media: &Media, probe: &ProbeResult) -> Result<bool> {
@@ -1802,6 +1857,31 @@ impl FeedCandidate {
 /// Order: continue-watching (most recently resumed first), then unwatched
 /// episodes grouped by series (newest series first, episodes ascending), then
 /// unwatched single items (newest first), then finished items.
+/// One folder of the library, as the person filed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryFolder {
+    /// Directory path below the source root, with `/` separators.
+    pub path: String,
+    pub count: i64,
+    pub duration: f64,
+}
+
+/// The directory a file sits in, relative to its source root.
+///
+/// Files directly in the root all land in `""`, which the UI shows as the name
+/// of the source itself rather than as a blank row.
+fn folder_of(root: &str, path: &str) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
+    let relative = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .trim_start_matches(['/', '\\']);
+    let parent = match relative.rmatch_indices(['/', '\\']).next() {
+        Some((index, _)) => &relative[..index],
+        None => "",
+    };
+    parent.replace('\\', "/")
+}
 fn rank_feed(candidates: Vec<FeedCandidate>, limit: usize, offset: usize) -> (Vec<FeedItem>, i64) {
     use std::cmp::Ordering;
 
@@ -3048,5 +3128,24 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), seen.len(), "no clip appears on two pages");
         assert_eq!(unique.len(), 10, "every clip is reachable by paging");
+    }
+
+    #[test]
+    fn a_folder_is_the_directory_relative_to_the_source_root() {
+        assert_eq!(folder_of(r"D:\Media", r"D:\Media\Show\ep1.mp4"), "Show");
+        assert_eq!(
+            folder_of(r"D:\Media", r"D:\Media\Show\Season 1\ep1.mp4"),
+            "Show/Season 1"
+        );
+        assert_eq!(
+            folder_of(r"D:\Media", r"D:\Media\loose.mp4"),
+            "",
+            "a file in the root belongs to the root, not to \"\""
+        );
+        assert_eq!(
+            folder_of("/media", "/media/anime/x/ep1.mkv"),
+            "anime/x",
+            "POSIX separators are normalised the same way"
+        );
     }
 }
