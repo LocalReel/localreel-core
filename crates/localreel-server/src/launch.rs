@@ -17,9 +17,6 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use localreel_kernel::config::{Config, RunMode};
 
-/// How many ports to try after the configured one in desktop mode.
-pub const PORT_SCAN_ATTEMPTS: u16 = 10;
-
 /// Environment facts used to choose a persona.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signals {
@@ -345,7 +342,9 @@ mod tests {
         let port = held.local_addr().unwrap().port();
 
         let failure = bind_listener("127.0.0.1", port, RunMode::Desktop).await;
-        let message = failure.err().expect("binding a busy port must fail").to_string();
+        let message = failure
+            .expect_err("binding a busy port must fail")
+            .to_string();
 
         assert!(message.contains(&port.to_string()), "{message}");
         assert!(message.contains("pair"), "{message}");
