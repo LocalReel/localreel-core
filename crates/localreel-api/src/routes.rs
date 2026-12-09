@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -55,6 +55,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/setup", post(auth::setup))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/device", post(auth::device_login))
+        // The pairing code a phone scans or types: no password, one use.
+        .route("/api/v1/auth/pair", post(pair_device))
         .route("/api/v1/auth/logout", post(auth::logout))
         // A share link is the only resource an unauthenticated request may
         // name; it grants read access to one item and nothing else.
@@ -224,6 +226,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/users/:id",
             patch(auth::update_user).delete(auth::delete_user),
         )
+        .route("/api/v1/pairing", post(create_pairing))
         .route("/api/v1/admin/sessions", get(auth::list_sessions))
         .route(
             "/api/v1/admin/sessions/:id/revoke",
@@ -2449,10 +2452,11 @@ async fn update_download(
         .manifest
         .clone()
         .unwrap_or_else(|| crate::update_runtime::DEFAULT_MANIFEST.to_string());
+    let base = state.config.update.download_base.clone();
     let data_dir = state.config.data_dir.clone();
     state
         .update
-        .start(&url, &data_dir)
+        .start(&url, &data_dir, base.as_deref())
         .map_err(|message| ApiError::new(StatusCode::CONFLICT, "update_unavailable", message))?;
     Ok(Json(state.update.download_json()))
 }
@@ -3952,6 +3956,115 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+#[derive(Debug, Deserialize)]
+struct PairRequest {
+    code: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Exchange a pairing code for a device token.
+///
+/// This is `device_login` without the password: the code proves the caller can
+/// see the console, which is what the password proved, and it stops being true
+/// 120 seconds later.
+async fn pair_device(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PairRequest>,
+) -> Result<Json<crate::auth::DeviceLoginResponse>, ApiError> {
+    state.login_limiter.check(peer.ip())?;
+    let Some((user_id, _username)) = state.pairings.redeem(&body.code, now_secs()) else {
+        // Guessing is a failure like any other, so it costs a login attempt.
+        state.login_limiter.record_failure(peer.ip());
+        return Err(
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "that pairing code is not valid",
+            )
+            .with_message_key("api.error.pairing_invalid"),
+        );
+    };
+    let user = state
+        .accounts
+        .get_user(user_id)?
+        .ok_or_else(|| ApiError::not_found("account"))?;
+    state.login_limiter.clear(peer.ip());
+    let device = state.accounts.create_device(
+        user.id,
+        body.name.as_deref().unwrap_or("LocalReel app"),
+        crate::auth::agent(&headers),
+    )?;
+    Ok(Json(crate::auth::DeviceLoginResponse {
+        token: device.token,
+        device_id: device.id,
+        expires_at: device.expires_at,
+        user,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatePairingRequest {
+    /// Whose device this will be. Omitted means the administrator asking.
+    #[serde(default)]
+    user_id: Option<i64>,
+}
+
+/// Mint a pairing code and the QR payload that carries it.
+///
+/// The QR names the address the server is actually reachable on, not the one in
+/// the browser's address bar: a phone on the LAN cannot use `127.0.0.1`, and
+/// asking a person to work that out is how this flow failed before.
+async fn create_pairing(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+    Json(body): Json<CreatePairingRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target = state
+        .accounts
+        .get_user(body.user_id.unwrap_or(current.user.id))?
+        .ok_or_else(|| ApiError::not_found("account"))?;
+    let minted = state.pairings.mint(target.id, &target.username, now_secs());
+    // `lan_address` reports host and port; a phone needs a scheme to use it.
+    let address = lan_address(state.config.port)
+        .map(|address| format!("http://{address}"))
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.config.port));
+    let url = format!(
+        "localreel://pair?u={}&c={}",
+        percent_encode(&address),
+        percent_encode(&minted.code.replace('-', ""))
+    );
+    let qr_svg = qrcode::QrCode::new(url.as_bytes())
+        .map_err(|error| ApiError::internal(format!("could not draw the pairing code: {error}")))?
+        .render::<qrcode::render::svg::Color>()
+        .quiet_zone(true)
+        .min_dimensions(220, 220)
+        .build();
+    Ok(Json(serde_json::json!({
+        "code": minted.code,
+        "expires_at": minted.expires_at,
+        "url": url,
+        "address": address,
+        "user": { "id": target.id, "username": target.username },
+        "qr_svg": qr_svg,
+    })))
+}
+
+/// Enough percent-encoding for a `localreel://` query value.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
 #[cfg(test)]
 mod tests {
     use super::*;

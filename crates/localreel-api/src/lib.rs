@@ -9,6 +9,8 @@ pub mod auth;
 pub mod error;
 pub mod guard;
 pub mod html;
+#[allow(dead_code)]
+pub mod pairing;
 pub mod rate;
 pub mod routes;
 pub mod shares;

@@ -28,7 +28,7 @@ pub const CSRF_HEADER: &str = "x-localreel-csrf";
 
 /// The browser that started a session, so the console can tell one apart from
 /// another. It is informational only; nothing authorises on it.
-fn agent(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn agent(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -75,6 +75,8 @@ const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/auth/login",
     "/api/v1/auth/setup",
     "/api/v1/auth/device",
+    // A pairing code is a credential in its own right; it carries no session.
+    "/api/v1/auth/pair",
 ];
 
 /// Prefixes that carry their own credential or use a separate token check.

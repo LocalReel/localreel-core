@@ -19,6 +19,8 @@ pub struct AppState {
     pub media: MediaService,
     pub accounts: AccountService,
     pub login_limiter: LoginLimiter,
+    /// Codes a phone can exchange for a device token; see [crate::pairing].
+    pub pairings: crate::pairing::PairingStore,
     /// Filesystem subscriptions for the enabled local sources.
     pub watchers: Arc<localreel_media::WatcherManager>,
     /// The single ffmpeg budget (transcode / HLS packaging).
@@ -100,6 +102,7 @@ impl AppState {
             media,
             accounts,
             login_limiter: LoginLimiter::new(),
+            pairings: crate::pairing::PairingStore::default(),
             watchers,
             transcodes,
             plugins,
