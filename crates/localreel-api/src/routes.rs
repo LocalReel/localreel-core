@@ -2454,11 +2454,10 @@ async fn update_download(
         .manifest
         .clone()
         .unwrap_or_else(|| crate::update_runtime::DEFAULT_MANIFEST.to_string());
-    let base = state.config.update.download_base.clone();
     let data_dir = state.config.data_dir.clone();
     state
         .update
-        .start(&url, &data_dir, base.as_deref())
+        .start(&url, &data_dir)
         .map_err(|message| ApiError::new(StatusCode::CONFLICT, "update_unavailable", message))?;
     Ok(Json(state.update.download_json()))
 }
