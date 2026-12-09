@@ -5,7 +5,7 @@
 //! the rest of the server does not need to care:
 //!
 //! * **desktop** — a person launched it (shortcut, double click, terminal):
-//!   open the UI, re-use a running instance, heal a busy port, stay visible.
+//!   open the UI, re-use a running instance, refuse a busy port, stay visible.
 //! * **server** — a service manager or container launched it: never open a
 //!   window, keep the configured port strictly, log to a file/journal.
 
@@ -127,34 +127,30 @@ pub fn probe(host: &str, port: u16) -> Option<RunningInstance> {
     Some(RunningInstance { version })
 }
 
-/// Bind the configured port.
+/// Bind the configured port, and only that port.
 ///
-/// Desktop heals a busy port by trying the next few; server stays strict so a
-/// reverse proxy, bookmark or container port mapping never silently points at
-/// nothing.
+/// Desktop used to heal a busy port by trying the next ten. That is how a phone
+/// pairs against `192.168.10.239:3001` one day and finds nothing on it the next:
+/// the server had quietly moved to 3002, and the phone was never told. A paired
+/// device holds an address, so the address has to hold. Refusing to start is the
+/// honest failure — it is visible, it names the port, and it cannot be mistaken
+/// for working.
 pub async fn bind_listener(
     host: &str,
     port: u16,
-    mode: RunMode,
+    _mode: RunMode,
 ) -> anyhow::Result<(tokio::net::TcpListener, u16)> {
     match tokio::net::TcpListener::bind((host, port)).await {
         Ok(listener) => Ok((listener, port)),
-        Err(error) if mode.is_desktop() && is_addr_in_use(&error) => {
-            for offset in 1..=PORT_SCAN_ATTEMPTS {
-                let Some(candidate) = port.checked_add(offset) else {
-                    break;
-                };
-                if let Ok(listener) = tokio::net::TcpListener::bind((host, candidate)).await {
-                    return Ok((listener, candidate));
-                }
-            }
-            Err(anyhow!(
-                "port {port} is in use and ports {}-{} are busy too; \
-                 stop the other program or run `localreel serve --port <port>`",
-                port + 1,
-                port.saturating_add(PORT_SCAN_ATTEMPTS)
-            ))
-        }
+        Err(error) if is_addr_in_use(&error) => Err(anyhow!(
+            "port {port} is already in use, so LocalReel did not start.\n\n\
+             The port is fixed on purpose: a phone that paired with this machine\n\
+             holds its address, and moving to another port would leave the phone\n\
+             pointing at nothing.\n\n\
+             Stop whatever is using {port} (a previous LocalReel still running is\n\
+             the usual one), or start on another port with\n\
+             `localreel serve --port <port>` and pair the phones again."
+        )),
         Err(error) => Err(anyhow!(error)).with_context(|| {
             format!(
                 "cannot bind {host}:{port}; choose another port with `--port` or \
@@ -339,5 +335,19 @@ mod tests {
         }
         let generic = std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use");
         assert!(is_addr_in_use(&generic));
+    }
+
+    #[tokio::test]
+    async fn a_busy_port_is_refused_rather_than_healed() {
+        // Hold a port, then ask for it: the answer must be an error that names
+        // the port, because a silent move is what broke paired phones.
+        let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = held.local_addr().unwrap().port();
+
+        let failure = bind_listener("127.0.0.1", port, RunMode::Desktop).await;
+        let message = failure.err().expect("binding a busy port must fail").to_string();
+
+        assert!(message.contains(&port.to_string()), "{message}");
+        assert!(message.contains("pair"), "{message}");
     }
 }
