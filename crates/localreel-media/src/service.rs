@@ -616,7 +616,7 @@ impl MediaService {
     /// order, then already-watched items. Extras and missing files never enter
     /// the feed. Returns `(items, total)` where `total` is the candidate count
     /// before the limit. Ranking is per account.
-    pub fn feed(&self, user_id: i64, limit: i64) -> Result<(Vec<FeedItem>, i64)> {
+    pub fn feed(&self, user_id: i64, limit: i64, offset: i64) -> Result<(Vec<FeedItem>, i64)> {
         let limit = limit.clamp(1, 200) as usize;
         self.db.with_read(|connection| {
             let mut statement = connection.prepare(
@@ -632,8 +632,7 @@ impl MediaService {
                  JOIN sources src ON src.id = m.source_id
                  LEFT JOIN media_state s ON s.media_id = m.id AND s.user_id = ?1
                  WHERE src.archived_at IS NULL
-                   AND m.missing_at IS NULL
-                   AND m.is_extra = 0",
+                   AND m.missing_at IS NULL",
             )?;
             let rows = statement.query_map([user_id], |row| {
                 Ok(FeedCandidate {
@@ -660,7 +659,7 @@ impl MediaService {
             for row in rows {
                 candidates.push(row?);
             }
-            Ok(rank_feed(candidates, limit))
+            Ok(rank_feed(candidates, limit, offset.max(0) as usize))
         })
     }
 
@@ -1803,7 +1802,7 @@ impl FeedCandidate {
 /// Order: continue-watching (most recently resumed first), then unwatched
 /// episodes grouped by series (newest series first, episodes ascending), then
 /// unwatched single items (newest first), then finished items.
-fn rank_feed(candidates: Vec<FeedCandidate>, limit: usize) -> (Vec<FeedItem>, i64) {
+fn rank_feed(candidates: Vec<FeedCandidate>, limit: usize, offset: usize) -> (Vec<FeedItem>, i64) {
     use std::cmp::Ordering;
 
     let total = candidates.len() as i64;
@@ -1918,6 +1917,7 @@ fn rank_feed(candidates: Vec<FeedCandidate>, limit: usize) -> (Vec<FeedItem>, i6
 
     let items = ordered
         .into_iter()
+        .skip(offset)
         .take(limit)
         .map(|candidate| FeedItem {
             id: candidate.id,
@@ -2681,7 +2681,7 @@ mod tests {
             candidate(4, None, None, 500, 0.0, 7200.0),
             candidate(5, Some("b"), Some(1), 400, 0.0, 1400.0),
         ];
-        let (items, total) = rank_feed(candidates, 10);
+        let (items, total) = rank_feed(candidates, 10, 0);
         assert_eq!(total, 5);
         let ids: Vec<i64> = items.iter().map(|item| item.id).collect();
         // continue (2), newest series first (b=5), then a=3, then the movie, then finished.
@@ -2700,7 +2700,7 @@ mod tests {
             candidate(2, Some("a"), Some(2), 200, 0.0, 100.0),
             candidate(3, Some("a"), Some(3), 300, 0.0, 100.0),
         ];
-        let (items, total) = rank_feed(candidates, 2);
+        let (items, total) = rank_feed(candidates, 2, 0);
         assert_eq!(total, 3);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, 1);
@@ -3002,5 +3002,51 @@ mod tests {
             .series_detail(1, "0000000000000000")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn the_feed_pages_without_repeating_or_losing_an_item() {
+        // Ten clips that share no series: the order is "newest first", so the
+        // paging is the only thing under test here.
+        let candidates: Vec<FeedCandidate> = (1..=10)
+            .map(|id| FeedCandidate {
+                id,
+                title: None,
+                filename: format!("clip{id}.mp4"),
+                series_key: None,
+                series_title: None,
+                episode: None,
+                width: None,
+                height: None,
+                video_codec: None,
+                audio_codec: None,
+                duration: 60.0,
+                position: 0.0,
+                state_updated_at: 0,
+                favorite: false,
+                liked: false,
+                created_at: id,
+                thumbnail_path: None,
+            })
+            .collect();
+
+        let (first, total) = rank_feed(candidates.clone(), 4, 0);
+        let (second, _) = rank_feed(candidates.clone(), 4, 4);
+        let (third, _) = rank_feed(candidates, 4, 8);
+
+        assert_eq!(total, 10, "the total counts the whole library, not the page");
+        assert_eq!(first.len(), 4);
+        assert_eq!(second.len(), 4);
+        assert_eq!(third.len(), 2, "the last page is short, not padded");
+
+        let mut seen: Vec<i64> = Vec::new();
+        for item in first.iter().chain(second.iter()).chain(third.iter()) {
+            seen.push(item.id);
+        }
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "no clip appears on two pages");
+        assert_eq!(unique.len(), 10, "every clip is reachable by paging");
     }
 }

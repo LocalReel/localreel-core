@@ -2452,10 +2452,11 @@ async fn update_download(
         .manifest
         .clone()
         .unwrap_or_else(|| crate::update_runtime::DEFAULT_MANIFEST.to_string());
+    let base = state.config.update.download_base.clone();
     let data_dir = state.config.data_dir.clone();
     state
         .update
-        .start(&url, &data_dir)
+        .start(&url, &data_dir, base.as_deref())
         .map_err(|message| ApiError::new(StatusCode::CONFLICT, "update_unavailable", message))?;
     Ok(Json(state.update.download_json()))
 }
@@ -2968,7 +2969,8 @@ async fn feed(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<FeedPage>, ApiError> {
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
-    let (items, total) = state.media.feed(current.user.id, limit)?;
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (items, total) = state.media.feed(current.user.id, limit, offset)?;
     Ok(Json(FeedPage { items, total }))
 }
 
