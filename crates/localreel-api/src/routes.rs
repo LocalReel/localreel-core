@@ -2933,6 +2933,10 @@ struct ListQuery {
     q: Option<String>,
     filter: Option<String>,
     include_archived: Option<bool>,
+    /// The folder below a source root, as `/api/v1/library/folders` reports it.
+    /// `?folder=` (present and empty) is the files sitting in a root, which is
+    /// different from leaving the parameter out.
+    folder: Option<String>,
 }
 
 /// HTTP view: storage addresses never belong in a library response.
@@ -2995,6 +2999,7 @@ async fn list_media(
             query: query.q.as_deref(),
             filter,
             include_archived_sources: query.include_archived.unwrap_or(false),
+            folder: query.folder.as_deref(),
         })?;
     let next_cursor = if offset + (items.len() as i64) < total {
         Some(offset + items.len() as i64)
@@ -6612,6 +6617,54 @@ mod tests {
         assert_eq!(status["setup_required"], false);
         assert_eq!(status["authenticated"], true);
         assert_eq!(status["user"]["role"], "admin");
+    }
+
+    /// The folder filter has to survive the HTTP boundary, including the empty
+    /// value that means "the files sitting directly in a source root" — a
+    /// different question from leaving the parameter out.
+    #[tokio::test]
+    async fn the_media_list_can_be_narrowed_to_one_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("media");
+        for relative in ["top.mp4", "Show/ep1.mp4", "Season 1/Show/ep1.mp4"] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let state = state_without_sign_in(dir.path());
+        let source = state.media.add_source(root.to_str().unwrap()).unwrap();
+        localreel_media::scan::discover_source(&state.db, &source).unwrap();
+        let app = router(state);
+
+        let page = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request(&uri)).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+
+        let show = page("/api/v1/media?folder=Show".to_string()).await;
+        assert_eq!(show["total"], 1, "{show}");
+        assert_eq!(show["items"][0]["filename"], "ep1.mp4");
+
+        // The same leaf name one level deeper is a different folder.
+        let nested = page("/api/v1/media?folder=Season%201%2FShow".to_string()).await;
+        assert_eq!(nested["total"], 1, "{nested}");
+        assert_eq!(nested["items"][0]["filename"], "ep1.mp4");
+        assert_ne!(nested["items"][0]["id"], show["items"][0]["id"]);
+
+        // `?folder=` is the root folder, not "no folder".
+        let at_root = page("/api/v1/media?folder=".to_string()).await;
+        assert_eq!(at_root["total"], 1, "{at_root}");
+        assert_eq!(at_root["items"][0]["filename"], "top.mp4");
+
+        let whole = page("/api/v1/media".to_string()).await;
+        assert_eq!(whole["total"], 3, "{whole}");
     }
 
     #[tokio::test]

@@ -28,6 +28,10 @@ pub struct MediaPageQuery<'a> {
     pub query: Option<&'a str>,
     pub filter: MediaFilter,
     pub include_archived_sources: bool,
+    /// The folder below a source root, as [`MediaService::library_folders`]
+    /// reports it. `Some("")` asks for the files directly in a root; `None`
+    /// asks for the whole library.
+    pub folder: Option<&'a str>,
 }
 
 /// First-party media service.
@@ -470,6 +474,7 @@ impl MediaService {
             query,
             filter,
             include_archived_sources,
+            folder,
         } = page;
         let limit = limit.clamp(1, 200);
         let offset = offset.max(0);
@@ -509,26 +514,68 @@ impl MediaService {
             };
             let from =
                 "FROM media m LEFT JOIN media_state s ON s.media_id = m.id AND s.user_id = ?";
-            let count_sql = format!("SELECT COUNT(*) {from} {where_clause}");
-            let total: i64 =
-                connection.query_row(&count_sql, params_from_iter(values.iter()), |row| {
-                    row.get(0)
-                })?;
-
             let order = match filter {
                 MediaFilter::Continue | MediaFilter::Favorites => "s.updated_at DESC, m.id DESC",
                 MediaFilter::All => "m.created_at DESC, m.id DESC",
             };
-            let list_sql = format!(
+            let select_sql = format!(
                 "SELECT m.id, m.uid, m.source_id, m.uri, m.canonical_path, m.filename,
                         m.title, m.duration, m.width, m.height, m.file_size, m.modified_at,
                         m.video_codec, m.audio_codec, m.bitrate, m.thumbnail_path,
                         m.missing_at, m.created_at, m.updated_at, m.series_key,
                         m.series_title, m.episode
                  {from} {where_clause}
-                 ORDER BY {order}
-                 LIMIT ? OFFSET ?"
+                 ORDER BY {order}"
             );
+
+            if let Some(folder) = folder {
+                // The folder is a Rust-side idea: it is computed from the source
+                // root and the file's path, so SQL cannot express "in this
+                // folder" without matching a same-named folder at any depth.
+                // Read the matching rows in order, judge each one, then page the
+                // filtered list in memory. The total has to be the filtered
+                // length, or the "load more" button counts rows the person will
+                // never see.
+                let mut statement = connection.prepare(&select_sql)?;
+                let rows = statement.query_map(params_from_iter(values.iter()), row_to_media)?;
+                let mut roots: HashMap<i64, String> = HashMap::new();
+                {
+                    let mut sources = connection.prepare("SELECT id, uri FROM sources")?;
+                    let rows = sources.query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (id, uri) = row?;
+                        roots.insert(id, uri);
+                    }
+                }
+                let mut matched: Vec<Media> = Vec::new();
+                for row in rows {
+                    let media = row?;
+                    let Some(root) = roots.get(&media.source_id) else {
+                        continue;
+                    };
+                    if folder_key(root, &media.canonical_path) == folder {
+                        matched.push(media);
+                    }
+                }
+                let total = matched.len() as i64;
+                let offset = offset as usize;
+                let items = matched
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit as usize)
+                    .collect();
+                return Ok((items, total));
+            }
+
+            let count_sql = format!("SELECT COUNT(*) {from} {where_clause}");
+            let total: i64 =
+                connection.query_row(&count_sql, params_from_iter(values.iter()), |row| {
+                    row.get(0)
+                })?;
+
+            let list_sql = format!("{select_sql} LIMIT ? OFFSET ?");
             values.push(limit.into());
             values.push(offset.into());
             let mut statement = connection.prepare(&list_sql)?;
@@ -694,7 +741,7 @@ impl MediaService {
                 let (root, path, duration) = row?;
                 all_clips += 1;
                 all_seconds += duration;
-                let key = folder_of(&root, &path);
+                let key = folder_key(&root, &path);
                 let entry = totals.entry(key).or_insert((0, 0.0));
                 entry.0 += 1;
                 entry.1 += duration;
@@ -1866,21 +1913,45 @@ pub struct LibraryFolder {
     pub duration: f64,
 }
 
+/// A path with `/` separators and without Windows' verbatim prefix, so a
+/// `file:///` source URI and a media row's plain path compare the same way.
+fn slashed(path: &str) -> String {
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/")
+}
+
 /// The directory a file sits in, relative to its source root.
 ///
 /// Files directly in the root all land in `""`, which the UI shows as the name
 /// of the source itself rather than as a blank row.
 fn folder_of(root: &str, path: &str) -> String {
-    let root = root.trim_end_matches(['/', '\\']);
+    let root = slashed(root);
+    let root = root.trim_end_matches('/');
+    let path = slashed(path);
     let relative = path
         .strip_prefix(root)
-        .unwrap_or(path)
-        .trim_start_matches(['/', '\\']);
-    let parent = match relative.rmatch_indices(['/', '\\']).next() {
-        Some((index, _)) => &relative[..index],
-        None => "",
-    };
-    parent.replace('\\', "/")
+        .unwrap_or(&path)
+        .trim_start_matches('/');
+    match relative.rfind('/') {
+        Some(index) => relative[..index].to_string(),
+        None => String::new(),
+    }
+}
+
+/// The folder key for a file in the source at `root_uri`.
+///
+/// Sources are stored as `file:///…` URIs while `media.canonical_path` keeps the
+/// plain path, so both sides go through [`slashed`] first. A source that is not
+/// local has no directory structure we can see, so its files all sit in the
+/// root key rather than being left out of the folders and the counts.
+fn folder_key(root_uri: &str, path: &str) -> String {
+    match MediaUri::parse(root_uri) {
+        Ok(MediaUri::Local(root)) => {
+            folder_of(&normalize_local_path(&root).to_string_lossy(), path)
+        }
+        _ => String::new(),
+    }
 }
 fn rank_feed(candidates: Vec<FeedCandidate>, limit: usize, offset: usize) -> (Vec<FeedItem>, i64) {
     use std::cmp::Ordering;
@@ -2680,6 +2751,7 @@ mod tests {
                     query: None,
                     filter: MediaFilter::All,
                     include_archived_sources: false,
+                    folder: None,
                 })
                 .unwrap()
                 .1,
@@ -2696,6 +2768,7 @@ mod tests {
                 query: None,
                 filter: MediaFilter::All,
                 include_archived_sources: false,
+                folder: None,
             })
             .unwrap();
         assert!(items.is_empty());
@@ -2709,10 +2782,138 @@ mod tests {
                 query: None,
                 filter: MediaFilter::All,
                 include_archived_sources: true,
+                folder: None,
             })
             .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(total, 1);
+    }
+
+    /// Insert one media row whose file sits at `path` (absolute, as the scanner
+    /// writes it) so the folder judgement has an input it cannot fake.
+    fn insert_media_at(service: &MediaService, source_id: i64, uid: &str, path: &Path) -> i64 {
+        let now = now_secs();
+        let canonical = path.to_str().unwrap().to_string();
+        service
+            .db
+            .with_write(|connection| {
+                connection.execute(
+                    "INSERT INTO media (
+                         uid, source_id, uri, canonical_path, filename, file_size,
+                         modified_at, created_at, updated_at, duration
+                     ) VALUES (?1, ?2, ?3, ?3, ?4, 0, 0, ?5, ?5, 0.0)",
+                    params![
+                        uid,
+                        source_id,
+                        canonical,
+                        path.file_name().unwrap().to_string_lossy(),
+                        now
+                    ],
+                )?;
+                Ok(connection.last_insert_rowid())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_folder_filter_does_not_mix_same_named_folders() {
+        let (dir, service) = setup();
+        let root = dir.path().join("media");
+        std::fs::create_dir_all(root.join("Season 1").join("Show")).unwrap();
+        let source = service.add_source(root.to_str().unwrap()).unwrap();
+
+        let top = insert_media_at(&service, source.id, "top", &root.join("top.mp4"));
+        let show = insert_media_at(
+            &service,
+            source.id,
+            "show",
+            &root.join("Show").join("ep1.mp4"),
+        );
+        let nested = insert_media_at(
+            &service,
+            source.id,
+            "nested",
+            &root.join("Season 1").join("Show").join("ep1.mp4"),
+        );
+
+        let page = |folder: Option<&str>| {
+            let (items, total) = service
+                .list_media_page(MediaPageQuery {
+                    user_id: 1,
+                    limit: 50,
+                    offset: 0,
+                    source_id: None,
+                    query: None,
+                    filter: MediaFilter::All,
+                    include_archived_sources: false,
+                    folder,
+                })
+                .unwrap();
+            let ids: Vec<i64> = items.into_iter().map(|item| item.id).collect();
+            (ids, total)
+        };
+
+        // The same leaf name at two depths is two folders, not one.
+        assert_eq!(page(Some("Show")), (vec![show], 1));
+        assert_eq!(page(Some("Season 1/Show")), (vec![nested], 1));
+        // Files sitting directly in the root are their own folder, named "".
+        assert_eq!(page(Some("")), (vec![top], 1));
+        assert_eq!(page(None).1, 3);
+
+        // The folders endpoint reads the source's `file:///…` URI, not the plain
+        // path stored on the media row; the two have to land on the same keys.
+        let (folders, clips, _) = service.library_folders(1).unwrap();
+        let mut keys: Vec<String> = folders.into_iter().map(|folder| folder.path).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["", "Season 1/Show", "Show"]);
+        assert_eq!(clips, 3);
+    }
+
+    #[test]
+    fn a_folder_page_returns_each_clip_once() {
+        let (dir, service) = setup();
+        let root = dir.path().join("media");
+        std::fs::create_dir_all(root.join("Show")).unwrap();
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        let source = service.add_source(root.to_str().unwrap()).unwrap();
+        for index in 0..7 {
+            insert_media_at(
+                &service,
+                source.id,
+                &format!("clip-{index}"),
+                &root.join("Show").join(format!("ep{index}.mp4")),
+            );
+        }
+        insert_media_at(
+            &service,
+            source.id,
+            "outside",
+            &root.join("Other").join("x.mp4"),
+        );
+
+        let mut seen = Vec::new();
+        let mut totals = Vec::new();
+        for offset in [0, 3, 6] {
+            let (items, total) = service
+                .list_media_page(MediaPageQuery {
+                    user_id: 1,
+                    limit: 3,
+                    offset,
+                    source_id: None,
+                    query: None,
+                    filter: MediaFilter::All,
+                    include_archived_sources: false,
+                    folder: Some("Show"),
+                })
+                .unwrap();
+            assert_eq!(total, 7, "the total is the filtered length");
+            totals.push(items.len());
+            seen.extend(items.into_iter().map(|item| item.id));
+        }
+        assert_eq!(totals, vec![3, 3, 1]);
+        let unique: HashSet<i64> = seen.iter().copied().collect();
+        assert_eq!(seen.len(), 7);
+        assert_eq!(unique.len(), 7, "no clip is returned twice");
     }
 
     #[test]
