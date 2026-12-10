@@ -2796,7 +2796,19 @@ mod tests {
     /// writes it) so the folder judgement has an input it cannot fake.
     fn insert_media_at(service: &MediaService, source_id: i64, uid: &str, path: &Path) -> i64 {
         let now = now_secs();
-        let canonical = path.to_str().unwrap().to_string();
+        // The scanner writes the path it walked under the canonical source root,
+        // so a row's `canonical_path` is the canonical spelling of the file — not
+        // the spelling of the temporary directory the test happened to build. On
+        // Windows the temp path carries an 8.3 short name and on macOS `/var` is
+        // a symlink to `/private/var`; both differ from what `canonicalize`
+        // returns, which is exactly what the real rows contain.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        if !path.exists() {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let canonical = path.canonicalize().unwrap().to_string_lossy().into_owned();
         service
             .db
             .with_write(|connection| {
