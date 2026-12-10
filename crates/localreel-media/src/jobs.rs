@@ -311,7 +311,10 @@ impl JobHandler for ProbeMediaHandler {
                 // library, which then failed to play with nothing to explain it.
                 // A cancelled probe proves nothing about the file, so it is not
                 // marked.
-                if !context.cancel_flag().load(std::sync::atomic::Ordering::Relaxed) {
+                if !context
+                    .cancel_flag()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     service.mark_unreadable(media.id)?;
                 }
                 return Err(error);

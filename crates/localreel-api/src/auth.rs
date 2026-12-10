@@ -200,8 +200,10 @@ pub async fn setup(
     Json(body): Json<Credentials>,
 ) -> Result<Response, ApiError> {
     if !state.accounts.setup_required()? {
-        return Err(ApiError::conflict("the owner account is already configured")
-            .with_message_key("api.error.setup_done"));
+        return Err(
+            ApiError::conflict("the owner account is already configured")
+                .with_message_key("api.error.setup_done"),
+        );
     }
     let user = account_work(&state, move |accounts| {
         accounts.setup_owner(&body.username, &body.password)
@@ -226,10 +228,8 @@ pub async fn login(
 ) -> Result<Response, ApiError> {
     state.login_limiter.check(peer.ip())?;
     if body.username.len() > 256 || body.password.len() > 4096 {
-        return Err(
-            ApiError::bad_request("credentials are too long")
-                .with_message_key("api.error.credentials_long"),
-        );
+        return Err(ApiError::bad_request("credentials are too long")
+            .with_message_key("api.error.credentials_long"));
     }
     let authenticated = account_work(&state, move |accounts| {
         accounts.authenticate(&body.username, &body.password)
@@ -298,10 +298,8 @@ pub async fn device_login(
 ) -> Result<Json<DeviceLoginResponse>, ApiError> {
     state.login_limiter.check(peer.ip())?;
     if body.username.len() > 256 || body.password.len() > 4096 {
-        return Err(
-            ApiError::bad_request("credentials are too long")
-                .with_message_key("api.error.credentials_long"),
-        );
+        return Err(ApiError::bad_request("credentials are too long")
+            .with_message_key("api.error.credentials_long"));
     }
     let authenticated = account_work(&state, move |accounts| {
         accounts.authenticate(&body.username, &body.password)
@@ -309,14 +307,12 @@ pub async fn device_login(
     .await?;
     let Some(user) = authenticated else {
         state.login_limiter.record_failure(peer.ip());
-        return Err(
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "invalid username or password",
-            )
-            .with_message_key("api.error.bad_credentials"),
-        );
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid username or password",
+        )
+        .with_message_key("api.error.bad_credentials"));
     };
     state.login_limiter.clear(peer.ip());
     let device = state.accounts.create_device(
@@ -338,10 +334,8 @@ pub async fn revoke_current_device(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let Some(token) = bearer_token(&headers) else {
-        return Err(
-            ApiError::bad_request("a device token is required")
-                .with_message_key("api.error.device_token"),
-        );
+        return Err(ApiError::bad_request("a device token is required")
+            .with_message_key("api.error.device_token"));
     };
     state.accounts.revoke_device_by_token(token)?;
     Ok(StatusCode::NO_CONTENT)

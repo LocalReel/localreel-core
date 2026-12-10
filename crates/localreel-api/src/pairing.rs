@@ -90,7 +90,10 @@ impl PairingStore {
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.codes.lock().unwrap_or_else(|error| error.into_inner()).len()
+        self.codes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 }
 
@@ -130,7 +133,10 @@ mod tests {
     fn a_code_is_spent_once() {
         let store = PairingStore::default();
         let minted = store.mint(7, "owner", 1_000);
-        assert_eq!(store.redeem(&minted.code, 1_010), Some((7, "owner".to_string())));
+        assert_eq!(
+            store.redeem(&minted.code, 1_010),
+            Some((7, "owner".to_string()))
+        );
         assert_eq!(store.redeem(&minted.code, 1_011), None, "a code works once");
     }
 
@@ -147,7 +153,12 @@ mod tests {
         let minted = store.mint(7, "owner", 1_000);
         let plain = minted.code.replace('-', "");
         assert!(store.redeem(&plain.to_lowercase(), 1_001).is_some());
-        assert!(store.redeem(&format!(" {} ", minted.code.replace('-', " ")), 1_002).is_none(), "already spent");
+        assert!(
+            store
+                .redeem(&format!(" {} ", minted.code.replace('-', " ")), 1_002)
+                .is_none(),
+            "already spent"
+        );
     }
 
     #[test]

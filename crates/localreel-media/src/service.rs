@@ -2517,7 +2517,10 @@ mod tests {
 
         assert!(service.mark_unreadable(media_id).unwrap());
         let after = service.get_media(media_id).unwrap().unwrap();
-        assert!(after.missing_at.is_some(), "an unreadable file stays usable");
+        assert!(
+            after.missing_at.is_some(),
+            "an unreadable file stays usable"
+        );
 
         // The job may run more than once for one row; a second failure must not
         // keep rewriting the timestamp.
@@ -3315,7 +3318,10 @@ mod tests {
         let (second, _) = rank_feed(candidates.clone(), 4, 4);
         let (third, _) = rank_feed(candidates, 4, 8);
 
-        assert_eq!(total, 10, "the total counts the whole library, not the page");
+        assert_eq!(
+            total, 10,
+            "the total counts the whole library, not the page"
+        );
         assert_eq!(first.len(), 4);
         assert_eq!(second.len(), 4);
         assert_eq!(third.len(), 2, "the last page is short, not padded");

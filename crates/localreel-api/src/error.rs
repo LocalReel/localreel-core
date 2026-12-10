@@ -204,7 +204,8 @@ fn invalid_input_key(message: &str) -> Option<&'static str> {
     let lower = lower
         .strip_prefix("invalid input: ")
         .unwrap_or(lower.as_str());
-    if lower.starts_with("source does not exist") || lower.starts_with("new source does not exist") {
+    if lower.starts_with("source does not exist") || lower.starts_with("new source does not exist")
+    {
         Some("api.error.source_missing")
     } else if lower.starts_with("source is not a directory")
         || lower.starts_with("new source is not a directory")
@@ -256,7 +257,10 @@ mod tests {
         let body = body_of(keyed.into_response()).await;
         assert_eq!(body["error"]["message_key"], "api.error.setup_done");
         // The English sentence stays: logs, curl and the release notes read it.
-        assert_eq!(body["error"]["message"], "the owner account is already configured");
+        assert_eq!(
+            body["error"]["message"],
+            "the owner account is already configured"
+        );
 
         // An error without a key says nothing rather than an empty string.
         let plain = body_of(ApiError::bad_request("something specific").into_response()).await;

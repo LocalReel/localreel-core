@@ -3963,7 +3963,6 @@ const INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-
 /// The library by folder, with the size of each and of the whole.
 ///
 /// `series_key` was a guess at how a library was organised, and it powered a
@@ -4011,14 +4010,12 @@ async fn pair_device(
     let Some((user_id, _username)) = state.pairings.redeem(&body.code, now_secs()) else {
         // Guessing is a failure like any other, so it costs a login attempt.
         state.login_limiter.record_failure(peer.ip());
-        return Err(
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "that pairing code is not valid",
-            )
-            .with_message_key("api.error.pairing_invalid"),
-        );
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "that pairing code is not valid",
+        )
+        .with_message_key("api.error.pairing_invalid"));
     };
     let user = state
         .accounts
