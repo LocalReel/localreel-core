@@ -9,7 +9,7 @@
 //! Copied from Cordis: the state machine, the "one transition at a time"
 //! discipline, and the rule that a plugin is not torn down while its callers
 //! are still inside it. Not copied from Cordis: everything that only makes
-//! sense when the plugin cannot die 鈥?backoff, crash detection, and the fact
+//! sense when the plugin cannot die — backoff, crash detection, and the fact
 //! that a failure is a state rather than an exception.
 
 use std::path::Path;

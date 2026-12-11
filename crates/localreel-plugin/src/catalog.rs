@@ -487,12 +487,12 @@ mod tests {
     fn title(remote_id: &str) -> Value {
         json!({
             "remote_id": remote_id,
-            "name": "绀轰緥褰辩墖",
+            "name": "示例影片",
             "lines": [{
-                "source_tag": "閲忓瓙",
+                "source_tag": "量子",
                 "episodes": [{
                     "index": 1,
-                    "name": "姝ｇ墖",
+                    "name": "正片",
                     "play_url": "https://cdn.example/1.m3u8"
                 }]
             }]
@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(store.count(Some("collector")).unwrap(), 2);
         let drafts = store.list(Some("collector"), 10).unwrap();
         assert_eq!(drafts.len(), 2);
-        assert_eq!(drafts[0].title["name"], "绀轰緥褰辩墖");
+        assert_eq!(drafts[0].title["name"], "示例影片");
     }
 
     #[test]
