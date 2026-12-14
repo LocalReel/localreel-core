@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum MediaFilter {
     All,
     Favorites,
+    Liked,
     Continue,
 }
 
@@ -13,6 +14,7 @@ impl MediaFilter {
         match value.to_ascii_lowercase().as_str() {
             "" | "all" => Some(Self::All),
             "favorites" | "favorite" => Some(Self::Favorites),
+            "liked" | "like" => Some(Self::Liked),
             "continue" | "continue_watching" => Some(Self::Continue),
             _ => None,
         }

@@ -941,6 +941,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "httpdate",
+ "localreel-experience",
  "localreel-kernel",
  "localreel-media",
  "localreel-plugin",
@@ -958,6 +959,20 @@ dependencies = [
  "tracing",
  "ureq",
  "uuid",
+ "zip",
+]
+
+[[package]]
+name = "localreel-experience"
+version = "0.5.29"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "walkdir",
+ "zip",
 ]
 
 [[package]]

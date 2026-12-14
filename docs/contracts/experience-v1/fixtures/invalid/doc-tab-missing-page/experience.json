@@ -1,0 +1,40 @@
+{
+  "api": 1,
+  "id": "lr.fixture.alpha",
+  "pages": {
+    "home": {
+      "node": {
+        "children": [
+          {
+            "style": {
+              "size": "title"
+            },
+            "text": {
+              "en": "Alpha",
+              "zh": "甲"
+            },
+            "type": "text"
+          }
+        ],
+        "style": {
+          "gap": "md",
+          "padding": "lg"
+        },
+        "type": "stack"
+      }
+    }
+  },
+  "schema": "localreel.experience/v1",
+  "tabs": [
+    {
+      "icon": "clapperboard",
+      "key": "home",
+      "label": {
+        "en": "Home",
+        "zh": "首页"
+      },
+      "order": 10,
+      "page": "ghost"
+    }
+  ]
+}

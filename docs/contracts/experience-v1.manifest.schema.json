@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localreel.dev/schema/experience-v1.manifest.json",
+  "title": "LocalReel Android experience manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "version", "kind", "platforms", "host", "name", "entry"],
+  "properties": {
+    "schema": { "const": "localreel.experience/v1" },
+    "id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "version": { "$ref": "#/$defs/version" },
+    "kind": { "enum": ["experience", "bundle"] },
+    "platforms": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["android", "ios"] }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min", "max"],
+      "properties": {
+        "min": { "$ref": "#/$defs/version" },
+        "max": { "$ref": "#/$defs/version" }
+      }
+    },
+    "name": { "$ref": "#/$defs/localizedText" },
+    "description": { "$ref": "#/$defs/localizedText" },
+    "publisher": { "type": "string", "maxLength": 120 },
+    "license": { "type": "string", "maxLength": 64 },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/capability" }
+    },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/permission" }
+    },
+    "requires": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "range"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "range": { "type": "string", "maxLength": 80 }
+        }
+      }
+    },
+    "conflicts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/id" }
+    },
+    "entry": { "$ref": "#/$defs/relativePath" },
+    "icon": { "$ref": "#/$defs/relativePath" },
+    "resources": {
+      "type": "array",
+      "maxItems": 512,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "bytes", "sha256"],
+        "properties": {
+          "path": { "$ref": "#/$defs/relativePath" },
+          "bytes": { "type": "integer", "minimum": 0, "maximum": 16777216 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "bundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["members"],
+      "properties": {
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "version"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" },
+              "version": { "$ref": "#/$defs/version" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "bundle" } }, "required": ["kind"] },
+      "then": { "required": ["bundle"] },
+      "else": { "not": { "required": ["bundle"] } }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d{1,9}\\.\\d{1,9}\\.\\d{1,9}(-[0-9A-Za-z][0-9A-Za-z.]*)?$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(?![/\\\\])(?!.*:)(?!.*\\\\)[^/]+(?:/[^/]+)*$",
+      "not": { "pattern": "(^|/)(\\.|\\.\\.)(/|$)" }
+    },
+    "localizedText": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["en"],
+      "properties": {
+        "en": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "zh": { "type": "string", "minLength": 1, "maxLength": 80 }
+      }
+    },
+    "capability": {
+      "enum": [
+        "media.read",
+        "library.browse",
+        "playback.prepare",
+        "state.read",
+        "state.write",
+        "series.read",
+        "discovery.read",
+        "history.read",
+        "history.write",
+        "account.read",
+        "preferences.read",
+        "preferences.write"
+      ]
+    },
+    "permission": {
+      "enum": ["history.record", "likes.write", "favorites.write", "progress.write", "notifications"]
+    }
+  }
+}

@@ -1,0 +1,242 @@
+{
+  "api": 1,
+  "data": {
+    "discovery": {
+      "page_size": 12,
+      "scope": "library",
+      "strategy": "random"
+    },
+    "sort": [
+      {
+        "direction": "desc",
+        "field": "recent",
+        "key": "recent",
+        "label": {
+          "en": "Recent",
+          "zh": "最近"
+        }
+      },
+      {
+        "direction": "asc",
+        "field": "title",
+        "key": "title",
+        "label": {
+          "en": "Title",
+          "zh": "标题"
+        }
+      }
+    ]
+  },
+  "endPolicy": {
+    "default": "nextEpisode",
+    "options": [
+      "nextEpisode",
+      "nextWork",
+      "loop",
+      "pause"
+    ]
+  },
+  "gestures": {
+    "doubleTap": "like",
+    "horizontal": "episode",
+    "longPress": "rate2",
+    "vertical": "work"
+  },
+  "id": "lr.fixture.rich",
+  "navigation": {
+    "tabs": [
+      "discover",
+      "library",
+      "profile"
+    ]
+  },
+  "pages": {
+    "discover": {
+      "node": {
+        "bind": "discovery.items",
+        "style": {
+          "grow": true
+        },
+        "type": "immersiveStage"
+      },
+      "title": {
+        "en": "Discover",
+        "zh": "发现"
+      }
+    },
+    "history": {
+      "node": {
+        "children": [
+          {
+            "props": {
+              "options": [
+                "all",
+                "today",
+                "yesterday",
+                "earlier"
+              ]
+            },
+            "type": "chips"
+          },
+          {
+            "bind": "history.items",
+            "type": "historyList"
+          }
+        ],
+        "type": "column"
+      }
+    },
+    "library": {
+      "node": {
+        "children": [
+          {
+            "props": {
+              "placeholder": "library.search"
+            },
+            "type": "search"
+          },
+          {
+            "bind": "library.folders",
+            "style": {
+              "columns": 2,
+              "gap": "md"
+            },
+            "type": "grid"
+          },
+          {
+            "bind": "library.media",
+            "style": {
+              "columns": 3,
+              "gap": "md"
+            },
+            "type": "grid"
+          }
+        ],
+        "type": "column"
+      }
+    },
+    "profile": {
+      "node": {
+        "children": [
+          {
+            "bind": "account.profile",
+            "type": "profileList"
+          },
+          {
+            "type": "settingsList"
+          }
+        ],
+        "type": "column"
+      }
+    }
+  },
+  "player": {
+    "inline": [
+      {
+        "action": {
+          "name": "fullscreen",
+          "type": "command"
+        },
+        "icon": "maximize",
+        "type": "button"
+      }
+    ],
+    "overlay": [
+      {
+        "action": {
+          "name": "episodes",
+          "type": "command"
+        },
+        "icon": "episodes",
+        "type": "button",
+        "when": {
+          "installed": "lr.official.episodes"
+        }
+      }
+    ]
+  },
+  "profile": [
+    {
+      "action": {
+        "page": "history",
+        "type": "navigate"
+      },
+      "detail": {
+        "en": "Find what you watched",
+        "zh": "找回看过的内容"
+      },
+      "icon": "history",
+      "key": "history",
+      "label": {
+        "en": "Watch history",
+        "zh": "观看历史"
+      },
+      "order": 10,
+      "when": {
+        "installed": "lr.official.history"
+      }
+    }
+  ],
+  "schema": "localreel.experience/v1",
+  "settings": [
+    {
+      "key": "autoNext",
+      "kind": "toggle",
+      "label": {
+        "en": "Autoplay next",
+        "zh": "自动下一集"
+      },
+      "pref": "autoNext"
+    },
+    {
+      "key": "startup",
+      "kind": "choice",
+      "label": {
+        "en": "Start page",
+        "zh": "启动页"
+      },
+      "options": [
+        "discover",
+        "library",
+        "continue"
+      ]
+    }
+  ],
+  "startup": {
+    "fallback": "library",
+    "mode": "page",
+    "page": "discover"
+  },
+  "tabs": [
+    {
+      "icon": "clapperboard",
+      "key": "discover",
+      "label": {
+        "en": "Discover",
+        "zh": "发现"
+      },
+      "order": 10,
+      "page": "discover"
+    },
+    {
+      "icon": "library",
+      "key": "library",
+      "label": {
+        "en": "Library",
+        "zh": "媒体库"
+      },
+      "order": 20,
+      "page": "library"
+    },
+    {
+      "icon": "user",
+      "key": "profile",
+      "label": {
+        "en": "Me",
+        "zh": "我的"
+      },
+      "order": 30,
+      "page": "profile"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+[package]
+name = "localreel-experience"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Declarative Android experience packages: manifest, document and archive rules"
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

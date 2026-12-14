@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://localreel.dev/schema/experience-v1.document.json",
+  "title": "LocalReel Android experience document",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "api"],
+  "properties": {
+    "schema": { "const": "localreel.experience/v1" },
+    "id": { "$ref": "#/$defs/id" },
+    "api": { "const": 1 },
+    "startup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["page"],
+      "properties": {
+        "page": { "type": "string" },
+        "fallback": { "type": "string" },
+        "mode": { "enum": ["discover", "library", "continue", "last", "page"] }
+      }
+    },
+    "navigation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tabs"],
+      "properties": {
+        "tabs": { "type": "array", "maxItems": 8, "items": { "type": "string" } }
+      }
+    },
+    "tabs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "label", "icon", "page"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "label": { "$ref": "#/$defs/localizedText" },
+          "icon": { "$ref": "#/$defs/icon" },
+          "page": { "type": "string" },
+          "order": { "type": "integer" },
+          "when": { "$ref": "#/$defs/when" }
+        }
+      }
+    },
+    "pages": {
+      "type": "object",
+      "maxProperties": 64,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node"],
+        "properties": {
+          "title": { "$ref": "#/$defs/localizedText" },
+          "node": { "$ref": "#/$defs/node" }
+        }
+      }
+    },
+    "gestures": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vertical": { "enum": ["work", "none"] },
+        "horizontal": { "enum": ["episode", "none"] },
+        "doubleTap": { "enum": ["like", "none"] },
+        "longPress": { "enum": ["rate2", "none"] }
+      }
+    },
+    "endPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": { "$ref": "#/$defs/endPolicy" },
+        "options": { "type": "array", "items": { "$ref": "#/$defs/endPolicy" } }
+      }
+    },
+    "player": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "overlay": { "type": "array", "items": { "$ref": "#/$defs/node" } },
+        "inline": { "type": "array", "items": { "$ref": "#/$defs/node" } }
+      }
+    },
+    "profile": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "label"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "label": { "$ref": "#/$defs/localizedText" },
+          "icon": { "$ref": "#/$defs/icon" },
+          "detail": { "$ref": "#/$defs/localizedText" },
+          "action": { "$ref": "#/$defs/action" },
+          "order": { "type": "integer" },
+          "when": { "$ref": "#/$defs/when" }
+        }
+      }
+    },
+    "settings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "label", "kind"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "label": { "$ref": "#/$defs/localizedText" },
+          "kind": { "enum": ["toggle", "choice", "page"] },
+          "pref": {
+            "enum": ["autoNext", "keepAwake", "compatible", "feedMuted", "watchMuted", "watchVolume"]
+          },
+          "options": { "type": "array" },
+          "action": { "$ref": "#/$defs/action" }
+        }
+      }
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "discovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strategy": { "enum": ["random", "sequential", "continue"] },
+            "scope": { "enum": ["library", "folder", "series"] },
+            "page_size": { "type": "integer", "minimum": 1, "maximum": 60 }
+          }
+        },
+        "sort": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "label", "field", "direction"],
+            "properties": {
+              "key": { "type": "string" },
+              "label": { "$ref": "#/$defs/localizedText" },
+              "field": { "enum": ["recent", "title", "duration", "episode"] },
+              "direction": { "enum": ["asc", "desc"] }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "localizedText": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["en"],
+      "properties": {
+        "en": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "zh": { "type": "string", "minLength": 1, "maxLength": 80 }
+      }
+    },
+    "icon": {
+      "enum": [
+        "clapperboard", "library", "settings", "user", "search", "heart", "bookmark",
+        "history", "play", "pause", "next", "previous", "volume", "volume-off",
+        "maximize", "minimize", "menu", "more", "check", "x", "monitor", "sparkles",
+        "episodes", "folder", "arrow-left", "arrow-right", "clock", "trash",
+        "download", "refresh"
+      ]
+    },
+    "when": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "installed": { "$ref": "#/$defs/id" },
+        "capability": { "type": "string" }
+      },
+      "anyOf": [{ "required": ["installed"] }, { "required": ["capability"] }]
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["navigate", "open", "play", "toggle", "command", "back", "close", "settings"] },
+        "page": { "type": "string" },
+        "target": { "type": "string" },
+        "name": { "type": "string" },
+        "value": {}
+      }
+    },
+    "style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gap": { "$ref": "#/$defs/spacing" },
+        "padding": { "$ref": "#/$defs/spacing" },
+        "padding_x": { "$ref": "#/$defs/spacing" },
+        "padding_y": { "$ref": "#/$defs/spacing" },
+        "margin": { "$ref": "#/$defs/spacing" },
+        "tone": {
+          "enum": ["fg", "muted", "faint", "accent", "accentInk", "white", "liked", "danger", "success"]
+        },
+        "size": {
+          "enum": ["micro", "tiny", "caption", "small", "body", "reading", "title", "heading", "display"]
+        },
+        "radius": { "enum": ["none", "sm", "md", "lg", "sheet", "pill"] },
+        "align": { "enum": ["start", "center", "end", "stretch", "space-between"] },
+        "columns": { "type": "integer", "minimum": 1, "maximum": 6 },
+        "grow": { "type": "boolean" },
+        "aspect": { "type": "number", "minimum": 0.2, "maximum": 4 }
+      }
+    },
+    "spacing": { "enum": ["none", "xs", "sm", "md", "lg", "xl", "xxl", "hero"] },
+    "endPolicy": { "enum": ["nextEpisode", "nextWork", "loop", "pause"] },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "enum": [
+            "stack", "row", "column", "scroll", "list", "grid", "safeArea", "drawer",
+            "overlay", "section", "text", "image", "icon", "spacer", "divider", "search",
+            "chips", "button", "progress", "cover", "folderCard", "mediaCard",
+            "episodeGrid", "historyList", "profileList", "settingsList", "backButton",
+            "badge", "empty", "immersiveStage", "playerSurface", "playerControls",
+            "episodeDrawer"
+          ]
+        },
+        "bind": {
+          "enum": [
+            "library.media", "library.folders", "works.items", "series.episodes",
+            "discovery.items", "history.items", "account.profile", "state.flags"
+          ]
+        },
+        "text": { "$ref": "#/$defs/localizedText" },
+        "label": { "type": "string" },
+        "icon": { "$ref": "#/$defs/icon" },
+        "style": { "$ref": "#/$defs/style" },
+        "action": { "$ref": "#/$defs/action" },
+        "when": { "$ref": "#/$defs/when" },
+        "props": { "type": "object" },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/node" } }
+      }
+    }
+  }
+}

@@ -1,0 +1,119 @@
+{
+  "api": 1,
+  "data": {
+    "sort": [
+      {
+        "direction": "asc",
+        "field": "episode",
+        "key": "episode",
+        "label": {
+          "en": "Episode",
+          "zh": "集数"
+        }
+      },
+      {
+        "direction": "desc",
+        "field": "duration",
+        "key": "duration",
+        "label": {
+          "en": "Length",
+          "zh": "时长"
+        }
+      }
+    ]
+  },
+  "id": "studio.reelshelf",
+  "navigation": {
+    "tabs": [
+      "shelves",
+      "library",
+      "profile"
+    ]
+  },
+  "pages": {
+    "library": {
+      "node": {
+        "bind": "library.media",
+        "style": {
+          "columns": 3,
+          "gap": "sm"
+        },
+        "type": "grid"
+      }
+    },
+    "profile": {
+      "node": {
+        "children": [
+          {
+            "bind": "account.profile",
+            "type": "profileList"
+          }
+        ],
+        "type": "column"
+      }
+    },
+    "shelves": {
+      "node": {
+        "children": [
+          {
+            "style": {
+              "size": "heading",
+              "tone": "fg"
+            },
+            "text": {
+              "en": "Pick a shelf",
+              "zh": "选一个片架"
+            },
+            "type": "text"
+          },
+          {
+            "bind": "library.folders",
+            "style": {
+              "columns": 2,
+              "gap": "md"
+            },
+            "type": "grid"
+          }
+        ],
+        "type": "column"
+      }
+    }
+  },
+  "schema": "localreel.experience/v1",
+  "startup": {
+    "mode": "page",
+    "page": "shelves"
+  },
+  "tabs": [
+    {
+      "icon": "folder",
+      "key": "shelves",
+      "label": {
+        "en": "Shelves",
+        "zh": "片架"
+      },
+      "order": 10,
+      "page": "shelves"
+    },
+    {
+      "icon": "library",
+      "key": "library",
+      "label": {
+        "en": "All",
+        "zh": "全部"
+      },
+      "order": 20,
+      "page": "library"
+    },
+    {
+      "icon": "user",
+      "key": "profile",
+      "label": {
+        "en": "Me",
+        "zh": "我的"
+      },
+      "order": 30,
+      "page": "profile"
+    }
+  ]
+}

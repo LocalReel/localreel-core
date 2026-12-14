@@ -1,0 +1,165 @@
+{
+  "schema": "localreel.experience/v1",
+  "generatedBy": "output/android-v1-review/fixtures/build-experience-fixtures.mjs",
+  "cases": [
+    {
+      "path": "valid/minimal",
+      "valid": true
+    },
+    {
+      "path": "valid/rich",
+      "valid": true
+    },
+    {
+      "path": "valid/bundle",
+      "valid": true
+    },
+    {
+      "path": "valid/studio",
+      "valid": true
+    },
+    {
+      "path": "valid/long-description",
+      "valid": true
+    },
+    {
+      "path": "valid/no-pages",
+      "valid": true
+    },
+    {
+      "path": "invalid/bad-id",
+      "stage": "manifest",
+      "code": "id_invalid"
+    },
+    {
+      "path": "invalid/bad-version",
+      "stage": "manifest",
+      "code": "version_invalid"
+    },
+    {
+      "path": "invalid/bad-schema",
+      "stage": "manifest",
+      "code": "schema_unsupported"
+    },
+    {
+      "path": "invalid/bad-host-range",
+      "stage": "manifest",
+      "code": "host_range_invalid"
+    },
+    {
+      "path": "invalid/unknown-capability",
+      "stage": "manifest",
+      "code": "capability_unknown"
+    },
+    {
+      "path": "invalid/unknown-permission",
+      "stage": "manifest",
+      "code": "permission_unknown"
+    },
+    {
+      "path": "invalid/self-dependency",
+      "stage": "manifest",
+      "code": "dependency_invalid"
+    },
+    {
+      "path": "invalid/bad-range",
+      "stage": "manifest",
+      "code": "dependency_invalid"
+    },
+    {
+      "path": "invalid/self-conflict",
+      "stage": "manifest",
+      "code": "conflict_self"
+    },
+    {
+      "path": "invalid/bad-entry",
+      "stage": "manifest",
+      "code": "entry_invalid"
+    },
+    {
+      "path": "invalid/icon-not-declared",
+      "stage": "manifest",
+      "code": "resource_missing"
+    },
+    {
+      "path": "invalid/description-too-long",
+      "stage": "manifest",
+      "code": "description_invalid"
+    },
+    {
+      "path": "invalid/bad-digest",
+      "stage": "manifest",
+      "code": "resource_digest_mismatch"
+    },
+    {
+      "path": "invalid/bundle-without-members",
+      "stage": "manifest",
+      "code": "kind_invalid"
+    },
+    {
+      "path": "invalid/bundle-contains-itself",
+      "stage": "manifest",
+      "code": "dependency_invalid"
+    },
+    {
+      "path": "invalid/doc-unknown-node",
+      "stage": "document",
+      "code": "node_unknown"
+    },
+    {
+      "path": "invalid/doc-unknown-binding",
+      "stage": "document",
+      "code": "binding_unknown"
+    },
+    {
+      "path": "invalid/doc-unknown-action",
+      "stage": "document",
+      "code": "action_invalid"
+    },
+    {
+      "path": "invalid/doc-unknown-command",
+      "stage": "document",
+      "code": "action_invalid"
+    },
+    {
+      "path": "invalid/doc-missing-page",
+      "stage": "document",
+      "code": "page_unknown"
+    },
+    {
+      "path": "invalid/doc-tab-missing-page",
+      "stage": "document",
+      "code": "page_unknown"
+    },
+    {
+      "path": "invalid/doc-too-deep",
+      "stage": "document",
+      "code": "tree_too_deep"
+    },
+    {
+      "path": "invalid/doc-duplicate-tab",
+      "stage": "document",
+      "code": "duplicate_key"
+    },
+    {
+      "path": "invalid/doc-empty-container",
+      "stage": "document",
+      "code": "document_json"
+    },
+    {
+      "path": "invalid/doc-hex-colour",
+      "stage": "document",
+      "code": "document_json"
+    },
+    {
+      "path": "invalid/doc-unknown-pref",
+      "stage": "document",
+      "code": "document_json"
+    },
+    {
+      "path": "invalid/doc-id-mismatch",
+      "stage": "document",
+      "code": "document_json"
+    }
+  ]
+}

@@ -53,5 +53,15 @@ pub fn list() -> &'static [Migration] {
             name: "devices",
             sql: include_str!("../migrations/0010_devices.sql"),
         },
+        Migration {
+            version: 11,
+            name: "watch_events",
+            sql: include_str!("../migrations/0011_watch_events.sql"),
+        },
+        Migration {
+            version: 12,
+            name: "watch_deletions",
+            sql: include_str!("../migrations/0012_watch_deletions.sql"),
+        },
     ]
 }

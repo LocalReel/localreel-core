@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/localreel-format",
+    "crates/localreel-experience",
     "crates/localreel-plugin",
     "crates/localreel-plugin-webdav",
     "crates/localreel-kernel",

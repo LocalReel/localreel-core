@@ -14,7 +14,15 @@ use crate::model::Source;
 
 /// Bump when the series parser's output changes so existing rows are recomputed
 /// on the next scan (see `media.series_rev`).
-const SERIES_REV: i64 = 1;
+const SERIES_REV: i64 = 2;
+
+/// A filesystem path in the shape `series::derive` produces: forward slashes,
+/// no trailing separator, lowercase, and without the Windows verbatim prefix.
+fn normalize_key(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    text.trim_end_matches('/').to_ascii_lowercase()
+}
 
 /// Result of one discovery pass (no probe/thumbnail yet).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -267,7 +275,20 @@ pub fn discover_source_with_storage(
                 }
             }
 
-            let series = crate::series::derive(&candidate.canonical_path, &candidate.filename);
+            // A file sitting directly in the source root is not a one-episode
+            // show: the folder it lives in is the library, not a title. Parse it
+            // for its episode number and extras flag, but drop the series key so
+            // the works list and the player treat it as a single work.
+            let parsed = crate::series::derive(&candidate.canonical_path, &candidate.filename);
+            // Only a local source has a directory a loose file can sit in.
+            let in_root = match &root {
+                MediaUri::Local(path) => parsed.key == normalize_key(path.as_path()),
+                _ => false,
+            };
+            let series_key = (!in_root).then(|| parsed.key.clone());
+            let series_title = (!in_root).then(|| parsed.title.clone());
+            let episode = parsed.episode;
+            let is_extra = parsed.is_extra;
             let series_rev = SERIES_REV;
             match existing.get(&candidate.uri) {
                 Some(existing) => {
@@ -292,10 +313,10 @@ pub fn discover_source_with_storage(
                                 candidate.filename,
                                 candidate.file_size,
                                 candidate.modified_at,
-                                series.key,
-                                series.title,
-                                series.episode,
-                                series.is_extra as i64,
+                                series_key,
+                                series_title,
+                                episode,
+                                is_extra as i64,
                                 series_rev,
                                 now,
                                 existing.id
@@ -314,10 +335,10 @@ pub fn discover_source_with_storage(
                              WHERE id = ?1 AND series_rev < ?6",
                             params![
                                 existing.id,
-                                series.key,
-                                series.title,
-                                series.episode,
-                                series.is_extra as i64,
+                                series_key,
+                                series_title,
+                                episode,
+                                is_extra as i64,
                                 series_rev
                             ],
                         )?;
@@ -339,10 +360,10 @@ pub fn discover_source_with_storage(
                             candidate.canonical_path,
                             candidate.filename,
                             derive_title(&candidate.filename),
-                            series.key,
-                            series.title,
-                            series.episode,
-                            series.is_extra as i64,
+                            series_key,
+                            series_title,
+                            episode,
+                            is_extra as i64,
                             series_rev,
                             candidate.file_size,
                             candidate.modified_at,

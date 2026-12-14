@@ -93,6 +93,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/media", get(list_media))
         .route("/api/v1/feed", get(feed))
         .route("/api/v1/series", get(list_series))
+        // The folder list is part of browsing, not administration: a viewer
+        // picks a folder in the media library. The handler is the same one the
+        // console uses; it is already scoped to the requesting account.
+        .route("/api/v1/library/folders", get(library_folders))
         .route("/api/v1/collections", get(list_collections))
         .route("/api/v1/series/:id", get(series_detail))
         .route("/api/v1/search", get(search_media))
@@ -117,7 +121,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest_service("/transcodes", transcodes)
         .nest_service("/previews", previews)
         .nest_service("/posters", posters)
-        .route("/hls/*path", get(serve_hls));
+        .route("/hls/*path", get(serve_hls))
+        // Published Android experience packages: any signed-in account reads,
+        // only an administrator writes (see extensions.rs).
+        .merge(crate::extensions::viewer_routes())
+        .merge(crate::history_api::routes())
+        .merge(crate::works_api::routes());
 
     // Administrators only: library structure, jobs, backups and accounts.
     let admin_api = Router::new()
@@ -227,8 +236,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             patch(auth::update_user).delete(auth::delete_user),
         )
         .route("/api/v1/pairing", post(create_pairing))
-        // The library as the person filed it: one row per folder.
-        .route("/api/v1/library/folders", get(library_folders))
         .route("/api/v1/admin/sessions", get(auth::list_sessions))
         .route(
             "/api/v1/admin/sessions/:id/revoke",
@@ -239,6 +246,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/admin/devices/:id/revoke",
             post(auth::revoke_device),
         )
+        .merge(crate::extensions::admin_routes())
         .route_layer(axum::middleware::from_fn(auth::require_admin));
 
     let api = public_api
@@ -2926,6 +2934,7 @@ async fn scan_source(
 
 #[derive(Debug, Deserialize)]
 struct ListQuery {
+    sort: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
     source_id: Option<i64>,
@@ -2987,10 +2996,9 @@ async fn list_media(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
     let filter = MediaFilter::parse(query.filter.as_deref().unwrap_or("all"))
-        .ok_or_else(|| ApiError::bad_request("filter must be all, favorites or continue"))?;
-    let (items, total) = state
-        .media
-        .list_media_page(localreel_media::MediaPageQuery {
+        .ok_or_else(|| ApiError::bad_request("filter must be all, favorites, liked or continue"))?;
+    let (items, total) = state.media.list_media_page_sorted(
+        localreel_media::MediaPageQuery {
             user_id: current.user.id,
             limit,
             offset,
@@ -2999,7 +3007,9 @@ async fn list_media(
             filter,
             include_archived_sources: query.include_archived.unwrap_or(false),
             folder: query.folder.as_deref(),
-        })?;
+        },
+        query.sort.as_deref(),
+    )?;
     let next_cursor = if offset + (items.len() as i64) < total {
         Some(offset + items.len() as i64)
     } else {
@@ -7083,5 +7093,115 @@ mod tests {
         assert!(if_modified_since_not_modified(&date, 1_699_999_999));
         assert!(!if_modified_since_not_modified(&date, 1_700_000_001));
         assert!(!if_modified_since_not_modified(&date, 0));
+    }
+
+    /// The distribution boundary the Android app depends on: an ordinary
+    /// account reads the published catalog, and cannot publish to it.
+    ///
+    /// This is the session and authorization half of the S0 check. The package
+    /// itself is built here rather than uploaded through the console so the test
+    /// exercises the store and the router's role gate without a browser.
+    #[tokio::test]
+    async fn a_viewer_reads_the_extension_catalog_but_cannot_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _admin_session, _admin_csrf) = signed_in(dir.path());
+
+        let package_dir = tempfile::tempdir().unwrap();
+        let package = package_dir.path().join("one.lrexp");
+        write_experience_package(&package, "lr.test.one", "1.0.0");
+        state
+            .extensions
+            .publish(&std::fs::read(&package).unwrap(), "owner", false)
+            .unwrap();
+
+        let viewer = state
+            .accounts
+            .create_user("viewer-a", "viewer password", localreel_media::Role::User)
+            .unwrap();
+        let session = state.accounts.create_session(viewer.id).unwrap();
+        let app = router(state);
+
+        // Reading is allowed, and the catalog must not leak the document body or
+        // any server path.
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/extensions/catalog", &session.id))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let catalog: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(catalog["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["entries"][0]["id"], "lr.test.one");
+        assert!(catalog["entries"][0].get("document").is_none());
+        assert!(!catalog.to_string().contains("data_dir"));
+
+        // The document is readable too, and is the declarative tree.
+        let response = app
+            .clone()
+            .oneshot(request_as(
+                "/api/v1/extensions/lr.test.one/1.0.0/document",
+                &session.id,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Publishing is an administrator action.
+        let response = app
+            .oneshot(request_json(
+                "POST",
+                "/api/v1/admin/extensions/publish",
+                &session.id,
+                &session.csrf,
+                "{}".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    fn write_experience_package(path: &std::path::Path, id: &str, version: &str) {
+        use std::io::Write as _;
+        let manifest = serde_json::json!({
+            "schema": "localreel.experience/v1",
+            "id": id,
+            "version": version,
+            "kind": "experience",
+            "platforms": ["android"],
+            "host": { "min": "1.0.0", "max": "2.0.0" },
+            "name": { "en": "Test package", "zh": "测试包" },
+            "entry": "experience.json",
+            "capabilities": ["media.read"],
+            "permissions": []
+        });
+        let document = serde_json::json!({
+            "schema": "localreel.experience/v1",
+            "id": id,
+            "api": 1,
+            "pages": {
+                "home": { "node": { "type": "stack", "children": [
+                    { "type": "text", "text": { "en": "Hi" } }
+                ] } }
+            },
+            "tabs": [{ "key": "home", "label": { "en": "Home" }, "icon": "clapperboard", "page": "home" }]
+        });
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("manifest.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        writer
+            .start_file("experience.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(&serde_json::to_vec(&document).unwrap())
+            .unwrap();
+        writer.finish().unwrap();
     }
 }

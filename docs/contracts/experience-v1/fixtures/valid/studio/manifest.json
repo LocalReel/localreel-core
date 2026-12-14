@@ -1,0 +1,33 @@
+{
+  "capabilities": [
+    "media.read",
+    "library.browse",
+    "state.read",
+    "state.write"
+  ],
+  "description": {
+    "en": "A folder-first experience built by someone else.",
+    "zh": "第三方做的目录优先体验。"
+  },
+  "entry": "experience.json",
+  "host": {
+    "max": "2.0.0",
+    "min": "1.0.0"
+  },
+  "id": "studio.reelshelf",
+  "kind": "experience",
+  "license": "Apache-2.0",
+  "name": {
+    "en": "Reel shelf studio",
+    "zh": "片架工作室"
+  },
+  "permissions": [
+    "likes.write"
+  ],
+  "platforms": [
+    "android"
+  ],
+  "publisher": "Studio (third party)",
+  "schema": "localreel.experience/v1",
+  "version": "1.0.0"
+}

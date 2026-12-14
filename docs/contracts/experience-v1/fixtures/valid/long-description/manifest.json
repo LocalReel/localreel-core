@@ -1,0 +1,28 @@
+{
+  "capabilities": [
+    "media.read",
+    "library.browse"
+  ],
+  "description": {
+    "en": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "zh": "说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明说明"
+  },
+  "entry": "experience.json",
+  "host": {
+    "max": "2.0.0",
+    "min": "1.0.0"
+  },
+  "id": "lr.fixture.long",
+  "kind": "experience",
+  "license": "Apache-2.0",
+  "name": {
+    "en": "Fixture long"
+  },
+  "permissions": [],
+  "platforms": [
+    "android"
+  ],
+  "publisher": "LocalReel tests",
+  "schema": "localreel.experience/v1",
+  "version": "1.0.0"
+}

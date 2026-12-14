@@ -7,7 +7,9 @@
 pub mod audit_guard;
 pub mod auth;
 pub mod error;
+pub mod extensions;
 pub mod guard;
+pub mod history_api;
 pub mod html;
 #[allow(dead_code)]
 pub mod pairing;
@@ -18,6 +20,7 @@ pub mod state;
 pub mod update;
 pub mod update_runtime;
 pub mod web;
+pub mod works_api;
 
 pub use routes::router;
 pub use state::AppState;

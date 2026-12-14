@@ -466,6 +466,14 @@ impl MediaService {
     /// `user_id` scopes the `Continue`/`Favorites` filters and the ordering to
     /// one account; the media rows themselves are shared by the household.
     pub fn list_media_page(&self, page: MediaPageQuery<'_>) -> Result<(Vec<Media>, i64)> {
+        self.list_media_page_sorted(page, None)
+    }
+
+    pub fn list_media_page_sorted(
+        &self,
+        page: MediaPageQuery<'_>,
+        sort: Option<&str>,
+    ) -> Result<(Vec<Media>, i64)> {
         let MediaPageQuery {
             user_id,
             limit,
@@ -502,6 +510,7 @@ impl MediaService {
             match filter {
                 MediaFilter::All => {}
                 MediaFilter::Favorites => conditions.push("s.favorite = 1"),
+                MediaFilter::Liked => conditions.push("s.liked = 1"),
                 MediaFilter::Continue => conditions.push(
                     "s.position > 0.0 AND s.duration > 0.0 AND s.position < s.duration - 5.0",
                 ),
@@ -514,9 +523,30 @@ impl MediaService {
             };
             let from =
                 "FROM media m LEFT JOIN media_state s ON s.media_id = m.id AND s.user_id = ?";
-            let order = match filter {
-                MediaFilter::Continue | MediaFilter::Favorites => "s.updated_at DESC, m.id DESC",
-                MediaFilter::All => "m.created_at DESC, m.id DESC",
+            let order = match sort {
+                Some("title:asc") => {
+                    "COALESCE(NULLIF(m.title, ''), m.filename) COLLATE NOCASE, m.id"
+                }
+                Some("title:desc") => {
+                    "COALESCE(NULLIF(m.title, ''), m.filename) COLLATE NOCASE DESC, m.id"
+                }
+                Some("episode:asc") => "m.episode IS NULL, m.episode, m.id",
+                Some("episode:desc") => "m.episode IS NULL, m.episode DESC, m.id",
+                Some("duration:asc") => "m.duration IS NULL, m.duration, m.id",
+                Some("duration:desc") => "m.duration IS NULL, m.duration DESC, m.id",
+                Some("recent:asc") => "m.created_at, m.id",
+                Some("recent:desc") => "m.created_at DESC, m.id DESC",
+                Some(_) => {
+                    return Err(localreel_kernel::error::KernelError::InvalidInput(
+                        "unsupported media sort".into(),
+                    ))
+                }
+                None => match filter {
+                    MediaFilter::Continue | MediaFilter::Favorites | MediaFilter::Liked => {
+                        "s.updated_at DESC, m.id DESC"
+                    }
+                    MediaFilter::All => "m.created_at DESC, m.id DESC",
+                },
             };
             let select_sql = format!(
                 "SELECT m.id, m.uid, m.source_id, m.uri, m.canonical_path, m.filename,

@@ -8,6 +8,7 @@ pub mod account;
 pub mod audit;
 pub mod backup;
 pub mod gate;
+pub mod history;
 pub mod jobs;
 pub mod legacy;
 pub mod metadata;
@@ -24,6 +25,7 @@ pub mod state_migration;
 pub mod storage;
 pub mod tracks;
 pub mod watch;
+pub mod works;
 
 pub use account::{
     session_public_id, AccountService, CurrentUser, Role, Session, SessionInfo, User, UserPatch,
@@ -35,6 +37,7 @@ pub use backup::{
     MAX_BACKUP_RESTORE_BYTES, MAX_BACKUP_USERS, MIN_BACKUP_FORMAT_VERSION,
 };
 pub use gate::{memory_pressure, ReapReport, TranscodeGate, TranscodeStatus};
+pub use history::{HistoryEntry, HistoryQuery, HistoryService, RecordInput, WatchEvent};
 pub use jobs::MediaJobs;
 pub use legacy::{import_legacy, ImportReport};
 pub use metadata::{
@@ -57,3 +60,4 @@ pub use state_migration::{
 pub use storage::StorageRegistry;
 pub use tracks::{is_chinese, normalize_language};
 pub use watch::{WatcherManager, WatcherStatus};
+pub use works::{DiscoveryQuery, Work, WorksService};

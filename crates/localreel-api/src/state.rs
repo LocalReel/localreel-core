@@ -27,6 +27,12 @@ pub struct AppState {
     pub transcodes: Arc<localreel_media::TranscodeGate>,
     /// The sidecar plugins this process started.
     pub plugins: Arc<localreel_plugin::PluginHost>,
+    /// Published Android experience packages and their revisioned catalog.
+    pub extensions: Arc<crate::extensions::Store>,
+    /// Watch history: one row per viewing, written only by the history extension.
+    pub history: localreel_media::HistoryService,
+    /// Works: episodes grouped the way the immersive and episode packages read them.
+    pub works: localreel_media::WorksService,
     /// The configuration file that was loaded, when there was one. `disable`
     /// and `enable` can write the switch back here instead of leaving a
     /// runtime-only state behind.
@@ -94,6 +100,9 @@ impl AppState {
             jobs.clone(),
             config.scan.watch,
         ));
+        let extensions = Arc::new(crate::extensions::Store::new(&config.data_dir));
+        let history = localreel_media::HistoryService::new(db.clone());
+        let works = localreel_media::WorksService::new(db.clone());
         Arc::new(Self {
             config,
             db,
@@ -106,6 +115,9 @@ impl AppState {
             watchers,
             transcodes,
             plugins,
+            extensions,
+            history,
+            works,
             config_source,
             metadata_provider,
             ffmpeg_capability,

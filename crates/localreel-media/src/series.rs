@@ -66,9 +66,19 @@ pub fn derive(canonical_path: &str, filename: &str) -> SeriesInfo {
 
     let mut title = clean_title(dir_name);
     if is_season_dir(dir_name) {
+        // `Series/Season 2/ep` -> "Series · Season 2".
         let parent_title = clean_title(grandparent);
         if !parent_title.is_empty() {
             title = format!("{parent_title} · {title}");
+        }
+    } else if is_season_dir(grandparent) {
+        // `Season 2/Series/ep` is the same show with the season one level up.
+        // Without the suffix that season derives the very same title as the
+        // plain `Series/ep` folder, and the library shows indistinguishable
+        // duplicates.
+        let season = clean_title(grandparent);
+        if !season.is_empty() {
+            title = format!("{title} · {season}");
         }
     }
     if title.is_empty() {
@@ -277,6 +287,15 @@ mod tests {
         );
         assert_eq!(info.title, "某动画 · 第二季");
         assert_eq!(info.episode, Some(1));
+    }
+
+    #[test]
+    fn a_season_above_the_show_still_gets_a_distinct_title() {
+        let plain = derive(r"D:\library\Show\ep1.mkv", "ep1.mkv");
+        let season = derive(r"D:\library\Season 2\Show\ep4.mkv", "ep4.mkv");
+        assert_eq!(plain.title, "Show");
+        assert_eq!(season.title, "Show · Season 2");
+        assert_ne!(plain.key, season.key);
     }
 
     #[test]

@@ -1,0 +1,29 @@
+{
+  "capabilities": [
+    "media.read",
+    "library.browse"
+  ],
+  "description": {
+    "en": "A package used by the contract tests.",
+    "zh": "契约测试用的包。"
+  },
+  "entry": "experience.json",
+  "host": {
+    "max": "2.0.0",
+    "min": "1.0.0"
+  },
+  "id": "lr.fixture.alpha",
+  "kind": "experience",
+  "license": "Apache-2.0",
+  "name": {
+    "en": "Fixture alpha",
+    "zh": "夹具甲"
+  },
+  "permissions": [],
+  "platforms": [
+    "android"
+  ],
+  "publisher": "LocalReel tests",
+  "schema": "localreel.experience/v1",
+  "version": "1.0.0"
+}

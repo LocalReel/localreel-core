@@ -1,0 +1,24 @@
+{
+  "api": 1,
+  "id": "lr.fixture.alpha",
+  "pages": {
+    "home": {
+      "node": {
+        "type": "stack"
+      }
+    }
+  },
+  "schema": "localreel.experience/v1",
+  "tabs": [
+    {
+      "icon": "clapperboard",
+      "key": "home",
+      "label": {
+        "en": "Home",
+        "zh": "首页"
+      },
+      "order": 10,
+      "page": "home"
+    }
+  ]
+}
