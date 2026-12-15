@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::desktop_manifest::{validate_asset_for_download, DesktopAsset, MAX_SETUP_BYTES};
 use crate::manifest::{to_hex, Asset};
 
 /// A release asset is an installer; 200 MiB is far above anything this project
@@ -26,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 pub enum DownloadError {
     #[error("only https downloads are allowed: {0}")]
     InsecureUrl(String),
+    #[error("invalid desktop setup asset: {0}")]
+    InvalidAsset(String),
     #[error("the asset {0} is larger than the {1} MiB limit")]
     TooLarge(String, u64),
     #[error("the download ended at {got} bytes, expected {expected}")]
@@ -68,13 +71,62 @@ pub fn download(asset: &Asset, directory: &Path) -> Result<PathBuf, DownloadErro
 pub fn download_with_progress(
     asset: &Asset,
     directory: &Path,
-    mut progress: impl FnMut(u64),
+    progress: impl FnMut(u64),
 ) -> Result<PathBuf, DownloadError> {
-    if !asset.url.starts_with("https://") {
-        return Err(DownloadError::InsecureUrl(asset.url.clone()));
-    }
     if asset.size > MAX_ASSET_BYTES {
         return Err(DownloadError::TooLarge(asset.url.clone(), MAX_ASSET_BYTES));
+    }
+    let name = file_name_for(asset);
+    download_named(
+        &asset.url,
+        &name,
+        asset.size,
+        &asset.sha256,
+        directory,
+        MAX_ASSET_BYTES,
+        progress,
+    )
+}
+
+/// Download and verify a desktop-v2 Setup asset. The name comes from the
+/// signed manifest (never from a redirect or URL), and the larger desktop
+/// limit still bounds the transfer.
+pub fn download_desktop_setup(
+    asset: &DesktopAsset,
+    directory: &Path,
+    progress: impl FnMut(u64),
+) -> Result<PathBuf, DownloadError> {
+    validate_asset_for_download(asset).map_err(DownloadError::InvalidAsset)?;
+    download_named(
+        &asset.url,
+        &asset.name,
+        asset.bytes,
+        &asset.sha256,
+        directory,
+        MAX_SETUP_BYTES,
+        progress,
+    )
+}
+
+/// Shared verified download: write to `.part`, enforce size/digest while
+/// streaming, and only then rename it into place.
+pub(crate) fn download_named(
+    url: &str,
+    name: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    directory: &Path,
+    max_bytes: u64,
+    mut progress: impl FnMut(u64),
+) -> Result<PathBuf, DownloadError> {
+    if !url.starts_with("https://") {
+        return Err(DownloadError::InsecureUrl(url.to_string()));
+    }
+    if expected_size > max_bytes {
+        return Err(DownloadError::TooLarge(
+            url.to_string(),
+            max_bytes / (1024 * 1024),
+        ));
     }
 
     fs::create_dir_all(directory).map_err(|error| DownloadError::Io {
@@ -82,13 +134,12 @@ pub fn download_with_progress(
         error: error.to_string(),
     })?;
 
-    let name = file_name_for(asset);
-    let final_path = directory.join(&name);
+    let final_path = directory.join(name);
     let part_path = directory.join(format!("{name}.part"));
 
     let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).build();
     let response = agent
-        .get(&asset.url)
+        .get(url)
         .set(
             "User-Agent",
             concat!("LocalReel/", env!("CARGO_PKG_VERSION")),
@@ -114,11 +165,11 @@ pub fn download_with_progress(
             break;
         }
         total += read as u64;
-        if total > MAX_ASSET_BYTES || (asset.size > 0 && total > asset.size) {
+        if total > max_bytes || (expected_size > 0 && total > expected_size) {
             let _ = fs::remove_file(&part_path);
             return Err(DownloadError::SizeMismatch {
                 got: total,
-                expected: asset.size,
+                expected: expected_size,
             });
         }
         hasher.update(&buffer[..read]);
@@ -131,20 +182,20 @@ pub fn download_with_progress(
     }
     drop(file);
 
-    if asset.size > 0 && total != asset.size {
+    if expected_size > 0 && total != expected_size {
         let _ = fs::remove_file(&part_path);
         return Err(DownloadError::SizeMismatch {
             got: total,
-            expected: asset.size,
+            expected: expected_size,
         });
     }
 
     let got = to_hex(&hasher.finalize());
-    if !asset.sha256.trim().is_empty() && !got.eq_ignore_ascii_case(asset.sha256.trim()) {
+    if !expected_sha256.trim().is_empty() && !got.eq_ignore_ascii_case(expected_sha256.trim()) {
         let _ = fs::remove_file(&part_path);
         return Err(DownloadError::DigestMismatch {
             got,
-            expected: asset.sha256.trim().to_string(),
+            expected: expected_sha256.trim().to_string(),
         });
     }
 

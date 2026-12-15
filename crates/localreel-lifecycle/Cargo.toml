@@ -1,0 +1,40 @@
+[package]
+name = "localreel-lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Single ownership contract for LocalReel Windows install, upgrade, recovery and uninstall"
+publish = false
+
+[lib]
+name = "localreel_lifecycle"
+path = "src/lib.rs"
+
+[[bin]]
+name = "localreel-maintenance"
+path = "src/main.rs"
+
+[[bin]]
+name = "localreel-launcher"
+path = "src/bin/localreel-launcher.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+clap = { workspace = true }
+rusqlite = { workspace = true, features = ["backup"] }
+localreel-update = { path = "../localreel-update" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

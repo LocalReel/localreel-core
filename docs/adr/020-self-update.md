@@ -39,8 +39,11 @@ convenience, not an authority; TLS only proves who served the bytes.
 
 ## Consequences
 
-- A mirror or an internal server can host updates (`[update] manifest`), but it
-  cannot forge one: verification is against the compiled-in key.
+- A mirror or an internal server can host updates (`[update] manifest`, and
+  `[update] download_base` for the installer bytes alone), but it cannot forge
+  one: verification is against the compiled-in key, and the size and SHA-256 of
+  the asset come from the signed manifest, so swapping the origin after
+  verification cannot swap the file.
 - Rotating the signing key means shipping a release that carries the new public
   key, then switching the secret. Until that release is installed, older
   binaries reject manifests signed with the new key — which is the intended

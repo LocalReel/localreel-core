@@ -176,6 +176,46 @@ pub struct Asset {
     pub sha256: String,
 }
 
+impl Asset {
+    /// The same file, fetched from `base` instead of the host the manifest
+    /// names.
+    ///
+    /// A mirror — a CDN, an internal server, a folder on the LAN — is only a
+    /// source of bytes: the file name, size and digest stay the ones the signed
+    /// manifest carries, so the download still fails if the mirror serves
+    /// anything other than the released file. Call this **after** the manifest
+    /// has been verified; rewriting a URL before verification would only ever
+    /// produce a manifest that no longer matches its signature.
+    ///
+    /// A `base` that is empty, or an asset URL with no file name to carry over,
+    /// leaves the URL alone rather than inventing one.
+    pub fn with_base(&self, base: &str) -> Asset {
+        let base = base.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return self.clone();
+        }
+        let Some(name) = asset_file_name(&self.url) else {
+            return self.clone();
+        };
+        Asset {
+            url: format!("{base}/{name}"),
+            ..self.clone()
+        }
+    }
+}
+
+/// The last path segment of an asset URL, without scheme, query or fragment.
+fn asset_file_name(url: &str) -> Option<&str> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let path = match path.split_once("://") {
+        // A bare host carries no file to move to a mirror.
+        Some((_, rest)) => rest.split_once('/').map(|(_, path)| path)?,
+        None => path,
+    };
+    let name = path.rsplit('/').next().unwrap_or_default();
+    (!name.is_empty()).then_some(name)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: String,
@@ -475,6 +515,46 @@ mod tests {
         assert_eq!(asset.kind, AssetKind::Setup);
         assert_eq!(asset.size, 20);
         assert!(manifest.asset_for(Platform::MacosArm64).is_none());
+    }
+
+    #[test]
+    fn a_mirror_base_keeps_the_file_name_and_the_digest() {
+        let manifest = Manifest::parse(BODY.as_bytes()).unwrap();
+        let asset = manifest.asset_for(Platform::WindowsX64).unwrap();
+        let mirrored = asset.with_base("https://cdn.example.com/localreel/");
+        assert_eq!(
+            mirrored.url,
+            "https://cdn.example.com/localreel/a-setup.exe"
+        );
+        // Only the origin moves: size and digest are still the signed ones, so
+        // the same download checks apply to the mirror.
+        assert_eq!(mirrored.size, asset.size);
+        assert_eq!(mirrored.sha256, asset.sha256);
+        assert_eq!(mirrored.kind, asset.kind);
+        assert_eq!(mirrored.platform, asset.platform);
+    }
+
+    #[test]
+    fn a_mirror_base_does_not_invent_a_url() {
+        let mut asset = Asset {
+            platform: Platform::WindowsX64,
+            kind: AssetKind::Setup,
+            url: "https://example.invalid/a-setup.exe?token=1#frag".into(),
+            size: 1,
+            sha256: String::new(),
+        };
+        assert_eq!(
+            asset.with_base("https://cdn.example.com/x").url,
+            "https://cdn.example.com/x/a-setup.exe"
+        );
+        for base in ["", "   ", "/"] {
+            assert_eq!(asset.with_base(base).url, asset.url);
+        }
+        asset.url = "https://example.invalid".into();
+        assert_eq!(
+            asset.with_base("https://cdn.example.com").url,
+            "https://example.invalid"
+        );
     }
 
     #[test]

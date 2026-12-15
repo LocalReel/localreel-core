@@ -51,6 +51,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     // endpoints themselves.
     let public_api = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/desktop/identity", get(desktop_identity))
         .route("/api/v1/auth/status", get(auth::status))
         .route("/api/v1/auth/setup", post(auth::setup))
         .route("/api/v1/auth/login", post(auth::login))
@@ -453,6 +454,40 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         media_count,
         uptime_seconds: (now_secs() - state.started_at).max(0),
     })
+}
+
+/// Prove to the desktop shell that this Core is the child it started.
+///
+/// A health response on a port is not proof of ownership: an independent
+/// server, an older installed process or anything else could be listening
+/// there. The desktop passes a random per-launch token and an instance id in
+/// the child environment, then requires this response (including the child
+/// pid) before it treats the process as its own. Without the environment
+/// variable the endpoint is absent, so normal/server deployments expose
+/// nothing extra.
+async fn desktop_identity(headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    let expected = match std::env::var("LOCALREEL_DESKTOP_TOKEN") {
+        Ok(value) if !value.is_empty() => value,
+        _ => return Err(ApiError::not_found("desktop identity")),
+    };
+    let provided = headers
+        .get("x-localreel-desktop-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if provided != expected {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid desktop identity token",
+        ));
+    }
+    Ok(Json(serde_json::json!({
+        "name": "LocalReel",
+        "product": "localreel",
+        "instance_id": std::env::var("LOCALREEL_DESKTOP_INSTANCE_ID").unwrap_or_default(),
+        "pid": std::process::id(),
+        "version": localreel_kernel::VERSION,
+    })))
 }
 
 /// Ask the process to stop. Administrators only: this is the desktop escape
@@ -2462,10 +2497,11 @@ async fn update_download(
         .manifest
         .clone()
         .unwrap_or_else(|| crate::update_runtime::DEFAULT_MANIFEST.to_string());
+    let base = state.config.update.download_base.clone();
     let data_dir = state.config.data_dir.clone();
     state
         .update
-        .start(&url, &data_dir)
+        .start(&url, &data_dir, base.as_deref())
         .map_err(|message| ApiError::new(StatusCode::CONFLICT, "update_unavailable", message))?;
     Ok(Json(state.update.download_json()))
 }

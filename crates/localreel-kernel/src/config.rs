@@ -114,13 +114,17 @@ pub struct AuthConfig {
 /// six second budget at most once per `interval_hours`. `feed` exists for
 /// mirrors and for tests. `manifest` is the signed `update.json` the download
 /// and install path reads; point it at an internal mirror to keep updates on
-/// the local network.
+/// the local network. `download_base` moves only the installer download to a
+/// CDN or mirror: the manifest names files by name, so the same release can be
+/// pulled from somewhere faster than the release host while the signature and
+/// the SHA-256 stay the ones compiled into this binary.
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
     pub check: bool,
     pub feed: Option<String>,
     pub interval_hours: u64,
     pub manifest: Option<String>,
+    pub download_base: Option<String>,
 }
 
 impl Default for UpdateConfig {
@@ -130,6 +134,7 @@ impl Default for UpdateConfig {
             feed: None,
             interval_hours: 24,
             manifest: None,
+            download_base: None,
         }
     }
 }
@@ -635,6 +640,18 @@ impl Config {
         if let Some(value) = file.update.interval_hours {
             self.update.interval_hours = value.max(1);
         }
+        if let Some(value) = file.update.manifest {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                self.update.manifest = Some(trimmed.to_string());
+            }
+        }
+        if let Some(value) = file.update.download_base {
+            let trimmed = value.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                self.update.download_base = Some(trimmed.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -781,6 +798,22 @@ impl Config {
             return Err(KernelError::Config(
                 "idle session seconds must be greater than 0".into(),
             ));
+        }
+        // The updater refuses plain http, so a typo here is a startup error
+        // rather than a download that fails when somebody finally clicks.
+        if let Some(manifest) = &self.update.manifest {
+            if !manifest.starts_with("https://") {
+                return Err(KernelError::Config(
+                    "the update manifest url must start with https://".into(),
+                ));
+            }
+        }
+        if let Some(base) = &self.update.download_base {
+            if !base.starts_with("https://") {
+                return Err(KernelError::Config(
+                    "the update download_base must start with https://".into(),
+                ));
+            }
         }
         if !self.allow_remote && !is_loopback_host(&self.host) {
             return Err(KernelError::Config(format!(
@@ -1203,6 +1236,8 @@ struct UpdateFile {
     check: Option<bool>,
     feed: Option<String>,
     interval_hours: Option<u64>,
+    manifest: Option<String>,
+    download_base: Option<String>,
 }
 
 /// `[plugin_runtime]` in the configuration file.
@@ -1589,6 +1624,59 @@ mod tests {
         assert_eq!(config.publishers[0].id, "acme");
         // Failure isolation is the default; strictness is opt-in.
         assert!(!config.plugin_runtime.strict);
+    }
+
+    #[test]
+    fn parses_the_update_mirror_settings() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            [update]
+            check = false
+            interval_hours = 6
+            manifest = "https://cdn.example.com/localreel/update.json"
+            download_base = "https://cdn.example.com/localreel/"
+            "#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.apply_file(file).unwrap();
+        config.validate().unwrap();
+        assert!(!config.update.check);
+        assert_eq!(config.update.interval_hours, 6);
+        assert_eq!(
+            config.update.manifest.as_deref(),
+            Some("https://cdn.example.com/localreel/update.json")
+        );
+        // The trailing slash is trimmed once, so a joined URL never doubles it.
+        assert_eq!(
+            config.update.download_base.as_deref(),
+            Some("https://cdn.example.com/localreel")
+        );
+    }
+
+    #[test]
+    fn refuses_a_plain_http_update_mirror() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            [update]
+            download_base = "http://mirror.internal/localreel"
+            "#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.apply_file(file).unwrap();
+        assert!(config.validate().is_err());
+
+        let file: ConfigFile = toml::from_str(
+            r#"
+            [update]
+            manifest = "http://mirror.internal/localreel/update.json"
+            "#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.apply_file(file).unwrap();
+        assert!(config.validate().is_err());
     }
 
     #[test]

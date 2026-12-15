@@ -70,6 +70,10 @@ pub async fn revoke_session(
 /// which must stay authenticated.
 const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/health",
+    // The desktop shell proves ownership of the child Core with its
+    // per-launch token on this endpoint; without the token environment it
+    // answers 404 like any absent route, and sign-in mode does not apply.
+    "/api/v1/desktop/identity",
     // The sign-in endpoints, named one by one.
     "/api/v1/auth/status",
     "/api/v1/auth/login",
@@ -743,6 +747,12 @@ fn is_secure(headers: &HeaderMap) -> bool {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn the_desktop_identity_probe_is_public_but_not_a_library_route() {
+        assert!(is_public_path("/api/v1/desktop/identity"));
+        assert!(!is_public_path("/api/v1/desktop/anything-else"));
+    }
 
     #[test]
     fn reads_a_cookie_from_a_combined_header() {

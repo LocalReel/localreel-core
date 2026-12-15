@@ -12,12 +12,19 @@
 //! the download. The state machine and the process handling live in the API,
 //! so this crate stays testable without a server and without a network.
 
+pub mod desktop_manifest;
 pub mod download;
 pub mod install;
 pub mod manifest;
 pub mod version;
 
-pub use download::{download, download_with_progress, DownloadError, MAX_ASSET_BYTES};
+pub use desktop_manifest::{
+    verify_local_setup, DesktopAsset, DesktopAssetKind, DesktopManifestError, DesktopUpdateContext,
+    DesktopUpdateManifest, TrustedKey, DESKTOP_SCHEMA, MAX_SETUP_BYTES,
+};
+pub use download::{
+    download, download_desktop_setup, download_with_progress, DownloadError, MAX_ASSET_BYTES,
+};
 pub use install::{detect, plan, ApplyPlan, InstallKind};
 pub use manifest::{
     verify_signature, Asset, AssetKind, Edition, Manifest, ManifestError, Platform,

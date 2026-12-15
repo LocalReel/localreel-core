@@ -139,8 +139,21 @@ impl Runtime {
 
     /// Fetch, verify and download the release in the background.
     ///
+    /// `download_base` is an optional CDN or internal mirror. The manifest still
+    /// comes from `manifest_url` and its signature is still checked against the
+    /// compiled-in key; only the installer bytes are pulled from `base`, where
+    /// the file keeps the name the manifest gives it. A mirror that is down,
+    /// stale or wrong cannot substitute a file: the size and the SHA-256 from
+    /// the signed manifest are checked on either path, and the release host is
+    /// tried when the mirror fails.
+    ///
     /// Returns immediately; the console polls [`Runtime::download_json`].
-    pub fn start(&self, manifest_url: &str, data_dir: &Path) -> Result<(), String> {
+    pub fn start(
+        &self,
+        manifest_url: &str,
+        data_dir: &Path,
+        download_base: Option<&str>,
+    ) -> Result<(), String> {
         if !self.inner.install.can_apply() {
             return Err(match self.inner.install.reason() {
                 Some(reason) => format!("this installation cannot update itself ({reason})"),
@@ -166,11 +179,13 @@ impl Runtime {
 
         let runtime = self.clone();
         let manifest_url = manifest_url.to_string();
+        let download_base = download_base.map(str::to_string);
         let directory = data_dir.join("updates");
         std::thread::Builder::new()
             .name("localreel-update".to_string())
             .spawn(move || {
-                let result = runtime.fetch_and_download(&manifest_url, &directory);
+                let result =
+                    runtime.fetch_and_download(&manifest_url, &directory, download_base.as_deref());
                 if let Ok(mut state) = runtime.inner.state.lock() {
                     match result {
                         Ok((version, payload)) => {
@@ -194,6 +209,7 @@ impl Runtime {
         &self,
         manifest_url: &str,
         directory: &Path,
+        download_base: Option<&str>,
     ) -> Result<(String, PathBuf), String> {
         if !manifest_url.starts_with("https://") {
             return Err(format!("the manifest url {manifest_url:?} is not https"));
@@ -233,13 +249,39 @@ impl Runtime {
             state.version = Some(manifest.version.clone());
         }
 
+        // Only now, with the signature verified, may the origin be swapped: the
+        // mirror serves the same file name, and the digest below is the signed
+        // one either way.
+        let mirrored = download_base
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(|base| asset.with_base(base));
+
         let runtime = self.clone();
-        let payload = localreel_update::download_with_progress(asset, directory, move |bytes| {
+        let mut report = move |bytes: u64| {
             if let Ok(mut state) = runtime.inner.state.lock() {
                 state.bytes = bytes;
             }
-        })
-        .map_err(|error| error.to_string())?;
+        };
+
+        let payload = match &mirrored {
+            Some(mirrored) => {
+                match localreel_update::download_with_progress(mirrored, directory, &mut report) {
+                    Ok(payload) => payload,
+                    Err(mirror_error) => {
+                        // Falling back is safe: the manifest still names the
+                        // release host, and both paths verify the same digest.
+                        if let Ok(mut state) = self.inner.state.lock() {
+                            state.bytes = 0;
+                        }
+                        localreel_update::download_with_progress(asset, directory, &mut report)
+                            .map_err(|error| format!("{mirror_error}; the release host: {error}"))?
+                    }
+                }
+            }
+            None => localreel_update::download_with_progress(asset, directory, &mut report)
+                .map_err(|error| error.to_string())?,
+        };
         Ok((manifest.version, payload))
     }
 
@@ -323,7 +365,11 @@ mod tests {
             install_dir: PathBuf::from("/tmp"),
         });
         let error = runtime
-            .start("https://example.invalid/update.json", Path::new("/tmp"))
+            .start(
+                "https://example.invalid/update.json",
+                Path::new("/tmp"),
+                None,
+            )
             .unwrap_err();
         assert!(error.contains("cannot update itself"));
         assert_eq!(runtime.download_json()["phase"], "idle");
