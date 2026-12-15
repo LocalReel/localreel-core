@@ -7,6 +7,15 @@ use localreel_lifecycle::{
 };
 use tempfile::TempDir;
 
+fn fixture_dir() -> TempDir {
+    // macOS exposes its temp directory through /var -> /private/var. Resolve
+    // the system prefix only, so production checks still reject fixture links.
+    let base = std::env::temp_dir();
+    #[cfg(target_os = "macos")]
+    let base = base.canonicalize().unwrap();
+    TempDir::new_in(base).unwrap()
+}
+
 fn write_payload(root: &Path, version: &str) {
     fs::create_dir_all(root.join("web")).unwrap();
     fs::write(
@@ -51,7 +60,7 @@ fn active_version(installation: &Installation) -> String {
 
 #[test]
 fn fresh_install_upgrade_and_resolve() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let install_root = temp.path().join("program");
     let data_root = temp.path().join("data");
     fs::create_dir_all(&data_root).unwrap();
@@ -120,7 +129,7 @@ fn fresh_install_upgrade_and_resolve() {
 
 #[test]
 fn downgrade_and_same_version_different_digest_are_refused() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let installation = Installation::open(&temp.path().join("program")).unwrap();
     let pkg_v2 = package(temp.path(), "v2", "2.0.0");
     let pkg_v1 = package(temp.path(), "v1", "1.0.0");
@@ -147,7 +156,7 @@ fn downgrade_and_same_version_different_digest_are_refused() {
 
 #[test]
 fn repair_restores_missing_file_and_keeps_data_generation() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let install_root = temp.path().join("program");
     let installation = Installation::open(&install_root).unwrap();
     let pkg = package(temp.path(), "v1", "1.0.0");
@@ -197,7 +206,7 @@ fn every_fault_point_reports_and_recovers() {
         (FaultPoint::AfterCommit, "2.0.0"),
     ];
     for (fault, expected_after_recovery) in cases {
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_dir();
         let install_root = temp.path().join("program");
         let installation = Installation::open(&install_root).unwrap();
         let pkg_v1 = package(temp.path(), "v1", "1.0.0");
@@ -256,7 +265,7 @@ fn fresh_install_faults_leave_nothing_active_and_can_retry() {
         FaultPoint::AfterActiveSwitch,
         FaultPoint::AfterVerifyBeforeCommit,
     ] {
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_dir();
         let install_root = temp.path().join("program");
         let installation = Installation::open(&install_root).unwrap();
         let pkg = package(temp.path(), "v1", "1.0.0");
@@ -281,7 +290,7 @@ fn fresh_install_faults_leave_nothing_active_and_can_retry() {
 
 #[test]
 fn failing_health_check_rolls_back_once_then_recovers_cleanly() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let installation = Installation::open(&temp.path().join("program")).unwrap();
     let pkg_v1 = package(temp.path(), "v1", "1.0.0");
     let pkg_v2 = package(temp.path(), "v2", "2.0.0");
@@ -310,7 +319,7 @@ fn failing_health_check_rolls_back_once_then_recovers_cleanly() {
 
 #[test]
 fn lock_is_exclusive_and_released_on_drop() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let state = temp.path().join("state");
     let lock = MaintenanceLock::acquire(&state).unwrap();
     let error = MaintenanceLock::acquire(&state).err().unwrap();
@@ -321,7 +330,7 @@ fn lock_is_exclusive_and_released_on_drop() {
 
 #[test]
 fn manifest_and_package_validation_rejects_unsafe_input() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let pkg = package(temp.path(), "v1", "1.0.0");
 
     // Extra unlisted payload is refused.
@@ -363,7 +372,7 @@ fn manifest_and_package_validation_rejects_unsafe_input() {
 
 #[test]
 fn uninstall_removes_only_owned_files_keeps_unknown_and_media() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let install_root = temp.path().join("program");
     let data_root = temp.path().join("data");
     fs::create_dir_all(&data_root).unwrap();
@@ -421,7 +430,7 @@ fn uninstall_removes_only_owned_files_keeps_unknown_and_media() {
 
 #[test]
 fn uninstall_recovers_pending_upgrade_first() {
-    let temp = TempDir::new().unwrap();
+    let temp = fixture_dir();
     let install_root = temp.path().join("program");
     let installation = Installation::open(&install_root).unwrap();
     let pkg_v1 = package(temp.path(), "v1", "1.0.0");
