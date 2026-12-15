@@ -4,9 +4,10 @@
 //! releases it when the process exits, including after a power loss or a
 //! forced termination, so there is never a stale PID file to guess about.
 
-#[cfg(not(windows))]
-use std::fs::OpenOptions;
+#[cfg(windows)]
 use std::fs::{self, File};
+#[cfg(not(windows))]
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 #[cfg(not(windows))]
 use std::path::PathBuf;
