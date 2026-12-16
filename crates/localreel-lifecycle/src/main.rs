@@ -170,9 +170,7 @@ fn run(cli: Cli) -> Result<serde_json::Value, LifecycleError> {
                 .map(localreel_lifecycle::manager::read_release_manifest)
                 .transpose()?;
             let installation = Installation::open(&root)?;
-            if root.join("state/journal.json").exists() {
-                installation.recover()?;
-            }
+            installation.recover_for_setup()?;
             installation.preflight(manifest.as_ref())?;
             Ok(json!({ "ok": true }))
         }

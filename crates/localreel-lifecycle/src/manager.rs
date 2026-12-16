@@ -137,10 +137,44 @@ impl Installation {
             io_error(format!("creating install root {}", root.display()), error)
         })?;
         let canonical = normalize_install_root(root)?;
-        for child in ["state", "maintenance", "releases/.staging", "LocalReel.exe"] {
+        for child in [
+            IDENTITY_FILE,
+            ACTIVE_FILE,
+            JOURNAL_FILE,
+            PREVIOUS_ACTIVE_FILE,
+            LAST_RECOVERY_FILE,
+            "state/maintenance.lock",
+            "state/desktop.lock",
+            "maintenance/localreel-maintenance.exe",
+            "maintenance/LICENSE.rtf",
+            "releases/.staging",
+            "LocalReel.exe",
+        ] {
             reject_reparse_chain(&canonical, Path::new(child))?;
         }
         Ok(Self { root: canonical })
+    }
+
+    /// A journal alone is not evidence that Setup owns this directory.
+    /// Explicit recovery remains available for an interrupted first install.
+    pub fn recover_for_setup(&self) -> Result<(), LifecycleError> {
+        let Some(journal) = self.read_journal()? else {
+            return Ok(());
+        };
+        let identity = self.read_identity()?.ok_or_else(|| {
+            LifecycleError::InvalidIdentity("journal without installation identity".into())
+        })?;
+        if identity.install_id != journal.install_id
+            || self
+                .read_active()?
+                .is_some_and(|active| active.install_id != identity.install_id)
+        {
+            return Err(LifecycleError::InvalidIdentity(
+                "transaction belongs to another installation".into(),
+            ));
+        }
+        self.recover()?;
+        Ok(())
     }
 
     /// Check ownership and ordering before Setup replaces any stable binaries.
@@ -352,6 +386,11 @@ impl Installation {
         match (identity, active) {
             (None, None) => self.apply_fresh(&package, options),
             (Some(identity), Some(active)) => {
+                if identity.install_id != active.install_id {
+                    return Err(LifecycleError::InvalidIdentity(
+                        "active pointer belongs to another installation".into(),
+                    ));
+                }
                 if identity.channel != package.manifest.channel {
                     return Err(LifecycleError::InvalidManifest(format!(
                         "package channel {:?} does not match installed channel {:?}",

@@ -59,6 +59,54 @@ fn active_version(installation: &Installation) -> String {
 }
 
 #[test]
+fn setup_never_locks_an_unowned_journal_or_damaged_identity() {
+    let temp = fixture_dir();
+    let root = temp.path().join("unknown");
+    let install = Installation::open(&root).unwrap();
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("journal.json"), b"invalid").unwrap();
+    assert!(install.recover_for_setup().is_err());
+    assert!(!state.join("maintenance.lock").exists());
+    assert!(!root.join("releases").exists());
+    let owned = Installation::open(&temp.path().join("owned")).unwrap();
+    let pkg = package(temp.path(), "sample", "1.0.0");
+    assert!(owned
+        .apply(&pkg, &options(Some(FaultPoint::AfterActiveSwitch)))
+        .is_err());
+    let journal = fs::read(owned.root().join("state/journal.json")).unwrap();
+    fs::write(state.join("journal.json"), &journal).unwrap();
+    assert!(install.recover_for_setup().is_err());
+    fs::write(state.join("identity.json"), b"{}").unwrap();
+    assert!(install.recover_for_setup().is_err());
+    assert!(!state.join("maintenance.lock").exists());
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), journal);
+    owned.recover_for_setup().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn state_file_links_are_refused_before_any_write() {
+    let temp = fixture_dir();
+    let root = temp.path().join("install");
+    fs::create_dir_all(root.join("state")).unwrap();
+    let outside = temp.path().join("keep");
+    fs::write(&outside, b"keep").unwrap();
+    for name in [
+        "desktop.lock",
+        "maintenance.lock",
+        "journal.json",
+        "identity.json",
+    ] {
+        let link = root.join("state").join(name);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(Installation::open(&root).is_err());
+        fs::remove_file(link).unwrap();
+    }
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+}
+
+#[test]
 fn fresh_install_upgrade_and_resolve() {
     let temp = fixture_dir();
     let install_root = temp.path().join("program");
