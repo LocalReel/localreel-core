@@ -32,6 +32,34 @@ fn make_library(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn full_text_index_survives_verification_without_mutating_the_archive() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("live.db");
+    let live = make_library(&source);
+    live.execute_batch(
+        "CREATE VIRTUAL TABLE media_fts USING fts5(title);
+         INSERT INTO media_fts VALUES ('summer adventure');",
+    )
+    .unwrap();
+    let archive = temp.path().join("archive");
+    backup_sqlite(&source, &archive).unwrap();
+    let bytes = fs::read(archive.join("localreel.db")).unwrap();
+    verify_backup(&archive).unwrap();
+    let restored = temp.path().join("restored.db");
+    restore_sqlite(&archive, &restored).unwrap();
+    assert_eq!(fs::read(archive.join("localreel.db")).unwrap(), bytes);
+    let count: i64 = Connection::open(restored)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM media_fts WHERE media_fts MATCH 'summer'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn sqlite_backup_includes_wal_and_restores_into_fresh_generation() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source").join("localreel.db");

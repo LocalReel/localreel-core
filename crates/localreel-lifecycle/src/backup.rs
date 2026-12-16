@@ -87,7 +87,18 @@ fn integrity_check(connection: &Connection) -> Result<String, LifecycleError> {
 }
 
 fn inspect_database(path: &Path) -> Result<(String, Vec<TableCount>), LifecycleError> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    // FTS5 integrity checks can issue writes even when checking a valid index.
+    // Inspect exactly the archived bytes in a private directory, ignoring any
+    // unrelated WAL files beside the archive. Never open the archive for writes.
+    let scratch =
+        tempfile::tempdir().map_err(|e| io_error("creating verification directory", e))?;
+    let copy = scratch.path().join(BACKUP_DATABASE_FILE);
+    let mut input = fs::File::open(path).map_err(|e| io_error("opening archive", e))?;
+    let mut output =
+        fs::File::create(&copy).map_err(|e| io_error("creating inspection copy", e))?;
+    std::io::copy(&mut input, &mut output).map_err(|e| io_error("copying archived database", e))?;
+    drop(output);
+    let connection = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|error| db_error(&format!("opening {}", path.display()), error))?;
     let integrity = integrity_check(&connection)?;
     let tables = if integrity == "ok" {
