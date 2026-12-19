@@ -708,6 +708,12 @@ impl Config {
         if let Some(value) = env_u64("LOCALREEL_CACHE_GC_INTERVAL_SECS")? {
             self.jobs.cache_gc_interval = Duration::from_secs(value);
         }
+        if let Some(value) = env_string("LOCALREEL_THUMBNAILS_DIR") {
+            self.media.thumbnail_dir = anchored(&cwd, PathBuf::from(value));
+        }
+        if let Some(value) = env_string("LOCALREEL_TRANSCODES_DIR") {
+            self.media.transcode_dir = anchored(&cwd, PathBuf::from(value));
+        }
         if let Some(value) = env_string("LOCALREEL_HLS_DIR") {
             self.media.hls_dir = anchored(&cwd, PathBuf::from(value));
         }

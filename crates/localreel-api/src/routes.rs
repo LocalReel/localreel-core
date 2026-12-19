@@ -476,7 +476,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
 /// pid) before it treats the process as its own. Without the environment
 /// variable the endpoint is absent, so normal/server deployments expose
 /// nothing extra.
-async fn desktop_identity(headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+async fn desktop_identity(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let expected = match std::env::var("LOCALREEL_DESKTOP_TOKEN") {
         Ok(value) if !value.is_empty() => value,
         _ => return Err(ApiError::not_found("desktop identity")),
@@ -497,6 +500,13 @@ async fn desktop_identity(headers: HeaderMap) -> Result<Json<serde_json::Value>,
         "product": "localreel",
         "instance_id": std::env::var("LOCALREEL_DESKTOP_INSTANCE_ID").unwrap_or_default(),
         "pid": std::process::id(),
+        "storage": {
+            "data": state.config.data_dir,
+            "database": state.config.db_path,
+            "thumbnails": state.config.media.thumbnail_dir,
+            "transcodes": state.config.media.transcode_dir,
+            "config": state.config.config_path,
+        },
         "version": localreel_kernel::VERSION,
     })))
 }
