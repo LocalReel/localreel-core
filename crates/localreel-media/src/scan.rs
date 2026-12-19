@@ -1,46 +1,35 @@
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Legacy `localreel_media::scan` path — now a thin compatibility wrapper.
+//!
+//! 18b removed **all** SQL against `media`, `media_variants`, `media_tracks`,
+//! `scan_runs` and `scan_issues` from this file. The old free functions keep
+//! their signatures and route through the new components:
+//!
+//! * provider resolution (`storage_for_source`, the old `StorageRouter` lookup)
+//!   stays here — the scanner never resolves plugins/providers;
+//! * [`MediaScanner`] walks the resolved `Storage`, owns `scan_runs`/
+//!   `scan_issues` and hands the discovery batch to the library;
+//! * [`MediaLibrary`] owns the single discovery transaction and calls the
+//!   derived-state port ([`MediaDerivedState`]) for variants/tracks
+//!   invalidation.
+//!
+//! The legacy behaviour (stat/walk failure -> failed run + one issue, cancel
+//! -> canceled run without apply, conflict -> issue, missing only on a complete
+//! traversal, etc.) is implemented in `localreel-media-scanner`; the tests
+//! below keep the old 8 compatibility assertions.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
 use localreel_kernel::storage::{LocalStorage, MediaUri, Storage, StorageRouter};
-use localreel_kernel::time::now_secs;
-use rusqlite::{params, OptionalExtension};
-use serde::Serialize;
-use uuid::Uuid;
+use localreel_media_library::{LibraryForScanner, MediaLibrary};
+use localreel_media_scanner::MediaScanner;
 
+use crate::derived::MediaDerivedState;
 use crate::model::Source;
 
-/// Bump when the series parser's output changes so existing rows are recomputed
-/// on the next scan (see `media.series_rev`).
-const SERIES_REV: i64 = 2;
-
-/// A filesystem path in the shape `series::derive` produces: forward slashes,
-/// no trailing separator, lowercase, and without the Windows verbatim prefix.
-fn normalize_key(path: &std::path::Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let text = text.strip_prefix("//?/").unwrap_or(&text);
-    text.trim_end_matches('/').to_ascii_lowercase()
-}
-
-/// Result of one discovery pass (no probe/thumbnail yet).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ScanDiscovery {
-    pub run_id: i64,
-    pub source_id: i64,
-    pub status: String,
-    pub discovered: usize,
-    pub added: usize,
-    pub updated: usize,
-    pub unchanged: usize,
-    pub missing: usize,
-    pub failed: usize,
-}
-
-const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "3gp", "ts", "mts", "m2ts",
-];
+pub use localreel_media_contract::v1::ScanDiscovery;
 
 /// Walk one local source and update `media` rows.
 ///
@@ -69,415 +58,28 @@ pub fn discover_source_with_cancel(
 
 /// The provider-based entry point. The media layer only sees [`Storage`], so a
 /// future WebDAV/SMB source can be scanned by passing its provider here.
+///
+/// 18b: the old direct SQL is gone. A library with the legacy derived-state
+/// port is combined with the scanner, which owns the history rows and applies
+/// discovery through the library. This is the exact assembly the default
+/// `MediaJobs` scanner uses.
 pub fn discover_source_with_storage(
     db: &Database,
     source: &Source,
     storage: &dyn Storage,
     cancel: &AtomicBool,
 ) -> Result<ScanDiscovery> {
-    let root = MediaUri::parse(&source.uri)?;
-    let root_stat = match storage.stat(&root) {
-        Ok(stat) => stat,
-        Err(error) => {
-            let message = format!("source root is unavailable: {error}");
-            let run_id = start_run(db, source)?;
-            finish_run(
-                db,
-                run_id,
-                "failed",
-                ScanCounts {
-                    failed: 1,
-                    ..ScanCounts::default()
-                },
-                &[(source.uri.clone(), message)],
-            )?;
-            return Ok(ScanDiscovery {
-                run_id,
-                source_id: source.id,
-                status: "failed".to_string(),
-                ..ScanDiscovery::empty(source.id, run_id)
-            });
-        }
-    };
-    if !root_stat.is_dir {
-        let message = "source root is not a directory".to_string();
-        let run_id = start_run(db, source)?;
-        finish_run(
-            db,
-            run_id,
-            "failed",
-            ScanCounts {
-                failed: 1,
-                ..ScanCounts::default()
-            },
-            &[(source.uri.clone(), message)],
-        )?;
-        return Ok(ScanDiscovery {
-            run_id,
-            source_id: source.id,
-            status: "failed".to_string(),
-            ..ScanDiscovery::empty(source.id, run_id)
-        });
-    }
-
-    let run_id = start_run(db, source)?;
-
-    let existing = load_existing(db, source.id)?;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut candidates = Vec::new();
-    let mut issues: Vec<(String, String)> = Vec::new();
-    let mut traversal_incomplete = false;
-
-    let walker = match storage.walk(&root) {
-        Ok(walker) => walker,
-        Err(error) => {
-            finish_run(
-                db,
-                run_id,
-                "failed",
-                ScanCounts {
-                    failed: 1,
-                    ..ScanCounts::default()
-                },
-                &[(
-                    source.uri.clone(),
-                    format!("cannot walk source root: {error}"),
-                )],
-            )?;
-            return Ok(ScanDiscovery {
-                run_id,
-                source_id: source.id,
-                status: "failed".to_string(),
-                ..ScanDiscovery::empty(source.id, run_id)
-            });
-        }
-    };
-
-    for entry in walker {
-        if cancel.load(Ordering::Relaxed) {
-            let counts = ScanCounts {
-                discovered: candidates.len(),
-                failed: issues.len(),
-                ..ScanCounts::default()
-            };
-            finish_run(db, run_id, "canceled", counts, &issues)?;
-            return Ok(ScanDiscovery {
-                run_id,
-                source_id: source.id,
-                status: "canceled".to_string(),
-                discovered: counts.discovered,
-                added: 0,
-                updated: 0,
-                unchanged: 0,
-                missing: 0,
-                failed: counts.failed,
-            });
-        }
-
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                traversal_incomplete = true;
-                issues.push((
-                    source.uri.clone(),
-                    format!("failed to read directory entry: {error}"),
-                ));
-                continue;
-            }
-        };
-        if entry.is_dir {
-            continue;
-        }
-        let (canonical_path, filename) = match MediaUri::parse(&entry.uri) {
-            Ok(MediaUri::Local(path)) => {
-                if !is_video_path(&path) {
-                    continue;
-                }
-                let filename = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| entry.name.clone());
-                (path.to_string_lossy().into_owned(), filename)
-            }
-            Ok(_) => {
-                // Remote entry: the URI is the identity and the provider knows
-                // how to reach the bytes. The extension comes from the name.
-                if !is_video_path(Path::new(&entry.name)) {
-                    continue;
-                }
-                (entry.uri.clone(), entry.name.clone())
-            }
-            Err(error) => {
-                issues.push((entry.uri.clone(), format!("invalid media uri: {error}")));
-                continue;
-            }
-        };
-        if !seen.insert(entry.uri.clone()) {
-            continue;
-        }
-        candidates.push(Candidate {
-            uri: entry.uri,
-            canonical_path,
-            filename,
-            file_size: i64::try_from(entry.size).unwrap_or(i64::MAX),
-            modified_at: entry.modified.unwrap_or(0),
-        });
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        let counts = ScanCounts {
-            discovered: candidates.len(),
-            failed: issues.len(),
-            ..ScanCounts::default()
-        };
-        finish_run(db, run_id, "canceled", counts, &issues)?;
-        return Ok(ScanDiscovery {
-            run_id,
-            source_id: source.id,
-            status: "canceled".to_string(),
-            discovered: counts.discovered,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            missing: 0,
-            failed: counts.failed,
-        });
-    }
-
-    let mut counts = ScanCounts {
-        discovered: candidates.len(),
-        ..ScanCounts::default()
-    };
-
-    let mut added = 0usize;
-    let mut updated = 0usize;
-    let mut unchanged = 0usize;
-
-    db.with_write(|connection| {
-        let transaction = connection.transaction()?;
-        let now = now_secs();
-
-        for candidate in &candidates {
-            let owner: Option<i64> = transaction
-                .query_row(
-                    "SELECT source_id FROM media WHERE uri = ?1",
-                    [&candidate.uri],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(owner_id) = owner {
-                if owner_id != source.id {
-                    issues.push((
-                        candidate.uri.clone(),
-                        format!("already indexed by source {owner_id}"),
-                    ));
-                    continue;
-                }
-            }
-
-            // A file sitting directly in the source root is not a one-episode
-            // show: the folder it lives in is the library, not a title. Parse it
-            // for its episode number and extras flag, but drop the series key so
-            // the works list and the player treat it as a single work.
-            let parsed = crate::series::derive(&candidate.canonical_path, &candidate.filename);
-            // Only a local source has a directory a loose file can sit in.
-            let in_root = match &root {
-                MediaUri::Local(path) => parsed.key == normalize_key(path.as_path()),
-                _ => false,
-            };
-            let series_key = (!in_root).then(|| parsed.key.clone());
-            let series_title = (!in_root).then(|| parsed.title.clone());
-            let episode = parsed.episode;
-            let is_extra = parsed.is_extra;
-            let series_rev = SERIES_REV;
-            match existing.get(&candidate.uri) {
-                Some(existing) => {
-                    let changed = existing.file_size != candidate.file_size
-                        || existing.modified_at != candidate.modified_at;
-                    if changed {
-                        transaction.execute("DELETE FROM media_variants WHERE media_id = ?1", [existing.id])?;
-                        transaction.execute("DELETE FROM media_tracks WHERE media_id = ?1 AND source = 'embedded'", [existing.id])?;
-                        transaction.execute(
-                            "UPDATE media SET
-                                 canonical_path = ?1, filename = ?2,
-                                 file_size = ?3, modified_at = ?4,
-                                 series_key = ?5, series_title = ?6,
-                                 episode = ?7, is_extra = ?8, series_rev = ?9,
-                                 thumbnail_path = NULL, missing_at = NULL,
-                                 duration = NULL, width = NULL, height = NULL,
-                                 video_codec = NULL, audio_codec = NULL, bitrate = NULL,
-                                 updated_at = ?10
-                             WHERE id = ?11",
-                            params![
-                                candidate.canonical_path,
-                                candidate.filename,
-                                candidate.file_size,
-                                candidate.modified_at,
-                                series_key,
-                                series_title,
-                                episode,
-                                is_extra as i64,
-                                series_rev,
-                                now,
-                                existing.id
-                            ],
-                        )?;
-                        updated += 1;
-                    } else {
-                        transaction.execute(
-                            "UPDATE media SET missing_at = NULL WHERE id = ?1 AND missing_at IS NOT NULL",
-                            [existing.id],
-                        )?;
-                        // Backfill rows created before the series migration.
-                        transaction.execute(
-                            "UPDATE media SET series_key = ?2, series_title = ?3,
-                                 episode = ?4, is_extra = ?5, series_rev = ?6
-                             WHERE id = ?1 AND series_rev < ?6",
-                            params![
-                                existing.id,
-                                series_key,
-                                series_title,
-                                episode,
-                                is_extra as i64,
-                                series_rev
-                            ],
-                        )?;
-                        unchanged += 1;
-                    }
-                }
-                None => {
-                    let uid = Uuid::new_v4().to_string();
-                    transaction.execute(
-                        "INSERT INTO media (
-                             uid, source_id, uri, canonical_path, filename, title,
-                             series_key, series_title, episode, is_extra, series_rev,
-                             file_size, modified_at, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
-                        params![
-                            uid,
-                            source.id,
-                            candidate.uri,
-                            candidate.canonical_path,
-                            candidate.filename,
-                            derive_title(&candidate.filename),
-                            series_key,
-                            series_title,
-                            episode,
-                            is_extra as i64,
-                            series_rev,
-                            candidate.file_size,
-                            candidate.modified_at,
-                            now
-                        ],
-                    )?;
-                    added += 1;
-                }
-            }
-        }
-
-        // Missing rows are marked, never deleted. Skip when the walk was
-        // incomplete so a permission error cannot hide a whole subtree.
-        let mut missing = 0usize;
-        if !traversal_incomplete {
-            for (uri, existing) in &existing {
-                if seen.contains(uri) {
-                    continue;
-                }
-                let changed = transaction.execute(
-                    "UPDATE media SET missing_at = ?1, updated_at = ?1
-                     WHERE id = ?2 AND missing_at IS NULL",
-                    params![now, existing.id],
-                )?;
-                missing += changed;
-            }
-        }
-
-        counts.added = added;
-        counts.updated = updated;
-        counts.unchanged = unchanged;
-        counts.removed = missing;
-        counts.failed = issues.len();
-
-        transaction.commit()?;
-        Ok(())
-    })?;
-
-    let status = if !issues.is_empty() {
-        "completed_with_errors"
-    } else {
-        "completed"
-    };
-    finish_run(db, run_id, status, counts, &issues)?;
-
-    Ok(ScanDiscovery {
-        run_id,
-        source_id: source.id,
-        status: status.to_string(),
-        discovered: counts.discovered,
-        added,
-        updated,
-        unchanged,
-        missing: counts.removed,
-        failed: counts.failed,
-    })
-}
-
-impl ScanDiscovery {
-    fn empty(source_id: i64, run_id: i64) -> Self {
-        Self {
-            run_id,
-            source_id,
-            status: "failed".to_string(),
-            discovered: 0,
-            added: 0,
-            updated: 0,
-            unchanged: 0,
-            missing: 0,
-            failed: 1,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct ScanCounts {
-    discovered: usize,
-    added: usize,
-    updated: usize,
-    unchanged: usize,
-    removed: usize,
-    failed: usize,
-}
-
-struct ExistingMedia {
-    id: i64,
-    file_size: i64,
-    modified_at: i64,
-}
-
-struct Candidate {
-    uri: String,
-    canonical_path: String,
-    filename: String,
-    file_size: i64,
-    modified_at: i64,
-}
-
-fn start_run(db: &Database, source: &Source) -> Result<i64> {
-    db.with_write(|connection| {
-        connection.execute(
-            "INSERT INTO scan_runs (source_id, source_uri, started_at, status)
-             VALUES (?1, ?2, ?3, 'running')",
-            params![source.id, source.uri, now_secs()],
-        )?;
-        Ok(connection.last_insert_rowid())
-    })
+    let library = MediaLibrary::new(db.clone()).with_derived_state(Arc::new(MediaDerivedState));
+    let library: Arc<dyn LibraryForScanner> = Arc::new(library);
+    MediaScanner::new(db.clone(), library).scan_source(source, storage, cancel)
 }
 
 /// Build the storage provider for a source.
 ///
 /// Local paths are the only registered provider today; a remote source is
 /// rejected here with a clear message until its provider is added to
-/// [`StorageRouter`].
+/// [`StorageRouter`]. This provider lookup stays in the compatibility layer:
+/// the scanner only ever sees `&dyn Storage`.
 pub fn storage_for_source(source: &Source) -> Result<StorageRouter> {
     match MediaUri::parse(&source.uri)? {
         MediaUri::Local(path) => Ok(StorageRouter::new(LocalStorage::new([path])?)),
@@ -485,87 +87,6 @@ pub fn storage_for_source(source: &Source) -> Result<StorageRouter> {
             "no storage provider registered for {} sources",
             other.kind()
         ))),
-    }
-}
-
-fn load_existing(db: &Database, source_id: i64) -> Result<HashMap<String, ExistingMedia>> {
-    db.with_read(|connection| {
-        let mut statement = connection
-            .prepare("SELECT uri, id, file_size, modified_at FROM media WHERE source_id = ?1")?;
-        let rows = statement.query_map([source_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                ExistingMedia {
-                    id: row.get(1)?,
-                    file_size: row.get(2)?,
-                    modified_at: row.get(3)?,
-                },
-            ))
-        })?;
-        let mut existing = HashMap::new();
-        for row in rows {
-            let (uri, media) = row?;
-            existing.insert(uri, media);
-        }
-        Ok(existing)
-    })
-}
-
-fn finish_run(
-    db: &Database,
-    run_id: i64,
-    status: &str,
-    counts: ScanCounts,
-    issues: &[(String, String)],
-) -> Result<()> {
-    db.with_write(|connection| {
-        let transaction = connection.transaction()?;
-        for (path, message) in issues {
-            transaction.execute(
-                "INSERT INTO scan_issues (run_id, source_id, path, message, created_at)
-                 VALUES (?1, COALESCE((SELECT source_id FROM scan_runs WHERE id = ?1), 0), ?2, ?3, ?4)",
-                params![run_id, path, message, now_secs()],
-            )?;
-        }
-        transaction.execute(
-            "UPDATE scan_runs SET
-                 finished_at = ?1, status = ?2, discovered = ?3, added = ?4,
-                 updated = ?5, unchanged = ?6, removed = ?7, failed = ?8
-             WHERE id = ?9",
-            params![
-                now_secs(),
-                status,
-                counts.discovered as i64,
-                counts.added as i64,
-                counts.updated as i64,
-                counts.unchanged as i64,
-                counts.removed as i64,
-                counts.failed as i64,
-                run_id
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    })
-}
-
-fn is_video_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| VIDEO_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-fn derive_title(filename: &str) -> Option<String> {
-    let stem = Path::new(filename)
-        .file_stem()
-        .and_then(|value| value.to_str())?
-        .replace(['_', '-'], " ");
-    let trimmed = stem.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
     }
 }
 
@@ -788,6 +309,84 @@ mod tests {
             .unwrap();
         assert!(missing_at.is_some());
         assert_eq!(favorite, 1);
+    }
+
+    #[test]
+    fn a_complete_rescan_restores_a_readable_file_and_keeps_user_state() {
+        let (dir, db, service) = setup();
+        let source_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let file = source_dir.join("episode.mp4");
+        std::fs::write(&file, b"episode").unwrap();
+        let source = service.add_source(source_dir.to_str().unwrap()).unwrap();
+        discover_source(&db, &source).unwrap();
+        let media_id: i64 = db
+            .with_read(|conn| Ok(conn.query_row("SELECT id FROM media", [], |row| row.get(0))?))
+            .unwrap();
+        let mut state = service.get_state(1, media_id).unwrap();
+        state.favorite = true;
+        state.position = 42.5;
+        service.save_state(&state).unwrap();
+
+        // A historical probe failure may have left the wrong marker. Only a
+        // complete scan that actually sees the matching file may clear it.
+        db.with_write(|conn| {
+            conn.execute(
+                "UPDATE media SET missing_at = 123 WHERE id = ?1",
+                [media_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let discovery = discover_source(&db, &source).unwrap();
+        assert_eq!(discovery.status, "completed");
+        let after = service.get_media(media_id).unwrap().unwrap();
+        assert!(after.missing_at.is_none());
+        let state = service.get_state(1, media_id).unwrap();
+        assert!(state.favorite);
+        assert_eq!(state.position, 42.5);
+        assert_eq!(std::fs::read(&file).unwrap(), b"episode");
+    }
+
+    #[test]
+    fn missing_rows_wait_for_a_restoring_scan_before_being_probed_again() {
+        let (dir, db, service) = setup();
+        let source_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let file = source_dir.join("episode.mp4");
+        std::fs::write(&file, b"episode").unwrap();
+        let source = service.add_source(source_dir.to_str().unwrap()).unwrap();
+        discover_source(&db, &source).unwrap();
+        let media_id: i64 = db
+            .with_read(|conn| Ok(conn.query_row("SELECT id FROM media", [], |row| row.get(0))?))
+            .unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+        discover_source(&db, &source).unwrap();
+        assert!(service
+            .get_media(media_id)
+            .unwrap()
+            .unwrap()
+            .missing_at
+            .is_some());
+        assert!(
+            service.probe_candidate_ids(source.id).unwrap().is_empty(),
+            "a vanished file must not drive repeated probe work"
+        );
+
+        std::fs::write(&file, b"episode").unwrap();
+        discover_source(&db, &source).unwrap();
+        assert!(service
+            .get_media(media_id)
+            .unwrap()
+            .unwrap()
+            .missing_at
+            .is_none());
+        assert_eq!(
+            service.probe_candidate_ids(source.id).unwrap(),
+            vec![media_id]
+        );
     }
 
     #[test]

@@ -1,0 +1,23 @@
+[package]
+name = "localreel-media-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel media library candidate: sole writer of sources/media/media_fts/media_metadata, discovery apply, read models and the frozen legacy media migration scope"
+publish = false
+
+[dependencies]
+localreel-media-contract = { path = "../localreel-media-contract" }
+localreel-db = { path = "../localreel-db" }
+localreel-foundation = { path = "../localreel-foundation" }
+localreel-media-playback = { path = "../localreel-media-playback" }
+localreel-storage-local = { path = "../localreel-storage-local" }
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,61 +1,15 @@
-//! Share links: one unguessable token that grants read-only access to one item.
+//! Compatibility path for the T19 share owner (`localreel-share`).
 //!
-//! A share link is the only thing in the product an unauthenticated request can
-//! name, so the rules are deliberately narrow: one token, one media item, an
-//! optional expiry, a revocation flag and a download switch. Nothing about the
-//! rest of the library is reachable through it, and the token is random rather
-//! than derived from the media id.
+//! Share-link SQL lives in the independent `localreel-share` crate. The legacy
+//! `MediaService` methods keep their signatures and still check media existence
+//! through the library before creating a link.
 
-use localreel_kernel::error::{KernelError, Result};
-use localreel_kernel::time::now_secs;
-use rusqlite::{params, OptionalExtension, Row};
-use serde::{Deserialize, Serialize};
+pub use localreel_share::{new_token, Share, ShareService};
 
 use crate::service::MediaService;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Share {
-    pub token: String,
-    pub media_id: i64,
-    pub created_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<i64>,
-    pub allow_download: bool,
-}
-
-impl Share {
-    /// Whether this link may be used right now.
-    pub fn is_active(&self, now: i64) -> bool {
-        self.revoked_at.is_none() && self.expires_at.is_none_or(|at| at > now)
-    }
-}
-
-/// A fresh token: 32 hex characters from a v4 UUID, so 122 random bits.
-///
-/// The media id never appears in the token, and guessing one is not something
-/// rate limiting has to compensate for.
-pub fn new_token() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
-}
-
-fn row_to_share(row: &Row<'_>) -> rusqlite::Result<Share> {
-    Ok(Share {
-        token: row.get(0)?,
-        media_id: row.get(1)?,
-        created_at: row.get(2)?,
-        expires_at: row.get(3)?,
-        revoked_at: row.get(4)?,
-        allow_download: row.get::<_, i64>(5)? != 0,
-    })
-}
-
-const COLUMNS: &str = "token, media_id, created_at, expires_at, revoked_at, allow_download";
+use localreel_kernel::error::Result;
 
 impl MediaService {
-    /// Create a link for one item. `ttl_secs` of `None` means it does not expire
-    /// until it is revoked.
     pub fn create_share(
         &self,
         media_id: i64,
@@ -63,115 +17,40 @@ impl MediaService {
         ttl_secs: Option<i64>,
         allow_download: bool,
     ) -> Result<Share> {
-        let now = now_secs();
-        let expires_at = match ttl_secs {
-            Some(seconds) if seconds > 0 => Some(
-                now.checked_add(seconds)
-                    .ok_or_else(|| KernelError::InvalidInput("expiry is too large".into()))?,
-            ),
-            Some(_) => {
-                return Err(KernelError::InvalidInput(
-                    "the expiry must be positive".into(),
-                ))
-            }
-            None => None,
-        };
-        let exists = self.database().with_read(|connection| {
-            Ok(connection.query_row(
-                "SELECT COUNT(*) FROM media WHERE id = ?1",
-                [media_id],
-                |row| row.get::<_, i64>(0),
-            )? > 0)
-        })?;
-        if !exists {
-            return Err(KernelError::InvalidInput(format!(
+        if self.get_media(media_id)?.is_none() {
+            return Err(localreel_kernel::error::KernelError::InvalidInput(format!(
                 "media {media_id} does not exist"
             )));
         }
-
-        let token = new_token();
-        self.database().with_write(|connection| {
-            connection.execute(
-                "INSERT INTO media_share (media_id, token, created_by, created_at, expires_at, allow_download)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![media_id, token, created_by, now, expires_at, allow_download as i64],
-            )?;
-            Ok(())
-        })?;
-
-        Ok(Share {
-            token,
-            media_id,
-            created_at: now,
-            expires_at,
-            revoked_at: None,
-            allow_download,
-        })
+        self.share_owner()
+            .create_share(media_id, created_by, ttl_secs, allow_download)
     }
 
-    /// Every link ever created for an item, newest first, so the owner can see
-    /// what exists and revoke the ones they forgot about.
     pub fn list_shares(&self, media_id: i64) -> Result<Vec<Share>> {
-        self.database().with_read(|connection| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT {COLUMNS} FROM media_share WHERE media_id = ?1 ORDER BY id DESC"
-            ))?;
-            let shares = statement
-                .query_map([media_id], row_to_share)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(shares)
-        })
+        self.share_owner().list_shares(media_id)
     }
 
-    /// Only the creator or an administrator can manage a link.
     pub fn list_shares_for_user(
         &self,
         media_id: i64,
         user_id: i64,
         admin: bool,
     ) -> Result<Vec<Share>> {
-        self.database().with_read(|connection| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT {COLUMNS} FROM media_share WHERE media_id = ?1 AND (?3 OR created_by = ?2) ORDER BY id DESC"
-            ))?;
-            let shares = statement.query_map(params![media_id, user_id, admin], row_to_share)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(shares)
-        })
+        self.share_owner()
+            .list_shares_for_user(media_id, user_id, admin)
     }
 
     pub fn revoke_share_for_user(&self, token: &str, user_id: i64, admin: bool) -> Result<bool> {
-        self.database().with_write(|connection| {
-            Ok(connection.execute(
-                "UPDATE media_share SET revoked_at = ?2 WHERE token = ?1 AND revoked_at IS NULL AND (?4 OR created_by = ?3)",
-                params![token, now_secs(), user_id, admin],
-            )? > 0)
-        })
+        self.share_owner()
+            .revoke_share_for_user(token, user_id, admin)
     }
 
-    /// The raw row, active or not; the caller decides whether that matters.
     pub fn share_by_token(&self, token: &str) -> Result<Option<Share>> {
-        self.database().with_read(|connection| {
-            Ok(connection
-                .query_row(
-                    &format!("SELECT {COLUMNS} FROM media_share WHERE token = ?1"),
-                    [token],
-                    row_to_share,
-                )
-                .optional()?)
-        })
+        self.share_owner().share_by_token(token)
     }
 
-    /// Revoke a link. Returns `false` when there was nothing to revoke, so the
-    /// API can answer 404 instead of pretending it worked.
     pub fn revoke_share(&self, token: &str) -> Result<bool> {
-        let now = now_secs();
-        self.database().with_write(|connection| {
-            let changed = connection.execute(
-                "UPDATE media_share SET revoked_at = ?2 WHERE token = ?1 AND revoked_at IS NULL",
-                params![token, now],
-            )?;
-            Ok(changed > 0)
-        })
+        self.share_owner().revoke_share(token)
     }
 }
 
@@ -180,6 +59,7 @@ mod tests {
     use super::*;
     use localreel_kernel::db::Database;
     use localreel_kernel::migrations;
+    use localreel_kernel::time::now_secs;
 
     fn setup() -> (tempfile::TempDir, MediaService, i64) {
         let dir = tempfile::tempdir().unwrap();

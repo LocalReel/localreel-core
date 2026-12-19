@@ -192,6 +192,71 @@ fn stdio_sidecar_serves_storage_without_a_tcp_port() {
     assert_eq!(bytes, b"bcd");
 }
 
+fn storage_snapshot(
+    transport: &str,
+    library: &Path,
+    install: &Path,
+) -> (u64, Vec<String>, Vec<String>, Vec<u8>) {
+    let program = format!("bin/plugin-demo{}", std::env::consts::EXE_SUFFIX);
+    let package = install.with_file_name(format!("demo-{transport}.lrplug"));
+    build_package(&package, &program, &manifest(&program, transport));
+    let extracted = extract(&package, install).unwrap();
+    let executable = install.join(&extracted.entry.program);
+    let runtime = Arc::new(
+        PluginRuntime::start(
+            &executable,
+            &extracted,
+            &json!({ "root": library.to_str().unwrap() }),
+            &localreel_plugin::PluginSandbox {
+                working_dir: Some(install.to_path_buf()),
+                roots: vec![library.to_string_lossy().into_owned()],
+                host_url: None,
+                limits: Default::default(),
+                app_container: false,
+                sandbox_program: None,
+            },
+        )
+        .unwrap(),
+    );
+    let storage = PluginStorage::new(runtime);
+    let file_uri = MediaUri::Local(library.join("a.mp4"));
+    let size = storage.stat(&file_uri).unwrap().size;
+    let mut listed: Vec<String> = storage
+        .list(&MediaUri::Local(library.to_path_buf()))
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    listed.sort();
+    let mut walked: Vec<String> = storage
+        .walk(&MediaUri::Local(library.to_path_buf()))
+        .unwrap()
+        .map(|entry| entry.unwrap().name)
+        .collect();
+    walked.sort();
+    let mut reader = storage.open_range(&file_uri, 1, 3).unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    (size, listed, walked, bytes)
+}
+
+#[test]
+fn http_and_stdio_return_identical_storage_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    std::fs::create_dir_all(library.join("sub")).unwrap();
+    std::fs::write(library.join("a.mp4"), b"abcdef").unwrap();
+    std::fs::write(library.join("sub").join("b.mkv"), b"12345").unwrap();
+
+    let over_http = storage_snapshot("http", &library, &dir.path().join("install-http"));
+    let over_stdio = storage_snapshot("stdio", &library, &dir.path().join("install-stdio"));
+    assert_eq!(over_http, over_stdio);
+    assert_eq!(over_http.0, 6);
+    assert_eq!(over_http.1, vec!["a.mp4", "sub"]);
+    assert_eq!(over_http.2, vec!["a.mp4", "b.mkv", "sub"]);
+    assert_eq!(over_http.3, b"bcd");
+}
+
 #[test]
 fn stdio_broker_calls_travel_over_pipes() {
     use std::io::{BufRead, BufReader, Write};

@@ -1,0 +1,16 @@
+[package]
+name = "localreel-storage-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel local-filesystem storage backend and URI contract"
+publish = false
+
+[dependencies]
+localreel-foundation = { path = "../localreel-foundation" }
+serde.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

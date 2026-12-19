@@ -62,6 +62,41 @@ impl Database {
         })
     }
 
+    /// Open an existing database through a single **read-only** connection.
+    ///
+    /// Used by host management to import the legacy `plugin_grants` table
+    /// without being able to modify it: SQLite itself rejects any write, and
+    /// this handle never runs the WAL/`journal_mode` pragmas that could touch
+    /// the file. `with_read` (and, because there are no reader connections,
+    /// the internal single connection) serves reads; `with_write` only succeeds
+    /// for statements that do not modify the database.
+    ///
+    /// The path must already exist; this never creates a database file.
+    pub fn open_read_only(path: &str) -> Result<Self> {
+        if !Path::new(path).is_file() {
+            return Err(KernelError::Config(format!(
+                "database does not exist: {path}"
+            )));
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA query_only = ON;",
+        )?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                write: Mutex::new(connection),
+                reads: Vec::new(),
+                next_read: AtomicUsize::new(0),
+                path: path.to_string(),
+            }),
+        })
+    }
+
     /// Run a write closure on the single writer connection.
     pub fn with_write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut connection = self
@@ -147,5 +182,33 @@ mod tests {
             .unwrap();
         assert_eq!(value, 7);
         db.health_check().unwrap();
+    }
+
+    #[test]
+    fn read_only_handle_reads_but_cannot_write_or_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readonly.db");
+        {
+            let db = Database::open(path.to_str().unwrap(), 1).unwrap();
+            db.with_write(|conn| {
+                conn.execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (7);")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let reader = Database::open_read_only(path.to_str().unwrap()).unwrap();
+        reader.health_check().unwrap();
+        let value: i64 = reader
+            .with_read(|conn| Ok(conn.query_row("SELECT v FROM t", [], |row| row.get(0))?))
+            .unwrap();
+        assert_eq!(value, 7);
+        let write = reader.with_write(|conn| {
+            conn.execute_batch("INSERT INTO t VALUES (8);")?;
+            Ok(())
+        });
+        assert!(write.is_err(), "a read-only handle must reject writes");
+        let missing = dir.path().join("missing.db");
+        assert!(Database::open_read_only(missing.to_str().unwrap()).is_err());
+        assert!(!missing.exists(), "read-only open must not create a file");
     }
 }

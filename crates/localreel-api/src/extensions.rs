@@ -1,21 +1,39 @@
 //! Distribution of declarative Android experience packages.
 //!
 //! Administrators upload a package; the server verifies it with
-//! [`localreel_experience`] and records the result in a revisioned catalog.
-//! Every signed-in account may then read the catalog and download an artifact;
-//! nobody but an administrator may publish, withdraw or delete one.
+//! [`localreel_experience`] (legacy `.lrexp`) or [`localreel_package`] (unified
+//! `.lrplug`) and records the result in a revisioned catalog. Every signed-in
+//! account may then read the catalog and download an artifact; nobody but an
+//! administrator may publish, withdraw or delete one.
 //!
 //! The catalog is a single JSON file under `<data>/extensions/`, written under a
 //! process mutex. That is enough for a library on one machine and it keeps the
 //! published state inspectable without opening the database.
+//!
+//! Legacy compatibility is deliberate (T11/11a):
+//!
+//! - `GET /api/v1/extensions/catalog` without `include=unified` is unchanged and
+//!   never lists unified packages; legacy `.lrexp` endpoints (`/document`,
+//!   `/assets/*path`, `/artifact`, `/events`, admin inspect/publish) keep their
+//!   old fields and errors;
+//! - unified packages are only visible through the opt-in `include=unified`
+//!   catalog fields and the new endpoints (`POST /extensions/preview`,
+//!   `/components/:component/document`, `/components/:component/assets/*path`);
+//! - an unsigned unified package may be published by an administrator and is
+//!   reported as `unverified`; when a detached signature is supplied
+//!   (`X-LocalReel-Signature`) it must verify against the configured trusted
+//!   publisher keys (`Config::publishers`, the `[[publishers]]` table) or the
+//!   publish is refused;
+//! - preview is a pure read: it never writes the catalog, installs, grants or
+//!   records a device choice.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
@@ -23,7 +41,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use localreel_experience::{ExperienceError, Package};
+use localreel_kernel::config::PluginPublisherConfig;
 use localreel_media::CurrentUser;
+use localreel_package::{
+    Environment, PackageFormat, Preview, Role as PackageRole, RuntimeKind, Trust,
+    TrustedPublisherKey,
+};
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -31,6 +54,33 @@ use crate::state::AppState;
 /// How many revision events the catalog keeps. Old enough for a phone that was
 /// offline for a week; bounded so the file cannot grow without limit.
 const MAX_EVENTS: usize = 500;
+/// Storage format marker for a legacy `.lrexp` catalog entry. Old
+/// `catalog.json` files have no `format` field and read as this value.
+const FORMAT_LEGACY: &str = "legacy";
+/// Storage format marker for a unified `.lrplug` catalog entry: the package
+/// manifest's `format` value.
+const FORMAT_UNIFIED: &str = "localreel.package";
+/// Largest accepted `POST /extensions/preview` request body (1 MiB).
+const MAX_PREVIEW_BODY_BYTES: usize = 1024 * 1024;
+/// Preview environment list limits (T11 contract §3.1.1 B).
+const MAX_PREVIEW_HOST_CAPABILITIES: usize = 256;
+const MAX_PREVIEW_PAIRED_SERVICES: usize = 256;
+const MAX_PREVIEW_INSTALLED: usize = 256;
+const MAX_PREVIEW_GRANTS: usize = 1024;
+const MAX_PREVIEW_RUNTIMES: usize = 8;
+const MAX_PREVIEW_DENIED: usize = 1024;
+/// Largest package the unified inspector accepts (64 MiB, the library limit).
+const UNIFIED_MAX_PACKAGE_BYTES: usize = localreel_package::MAX_PACKAGE_BYTES as usize;
+/// Optional detached-signature request header on admin inspect/publish.
+const SIGNATURE_HEADER: &str = "x-localreel-signature";
+
+fn default_entry_format() -> String {
+    FORMAT_LEGACY.to_string()
+}
+
+fn is_legacy_format(format: &str) -> bool {
+    format == FORMAT_LEGACY
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
@@ -51,6 +101,20 @@ pub struct Entry {
     pub status: String,
     #[serde(default)]
     pub withdrawn_at: Option<i64>,
+    /// Storage format: absent/`legacy` for `.lrexp`, `localreel.package` for a
+    /// unified `.lrplug`. Omitted when serialized for legacy entries so a
+    /// legacy-only `catalog.json` stays byte-compatible.
+    #[serde(
+        default = "default_entry_format",
+        skip_serializing_if = "is_legacy_format"
+    )]
+    pub format: String,
+    /// Detached Ed25519 signature over the package digest, hex, for a signed
+    /// unified package. Not a secret: it is only used to rebuild trust for
+    /// previews and to report signature state. `None` for legacy and unsigned
+    /// unified entries. Omitted from serialized legacy entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 impl Entry {
@@ -58,9 +122,31 @@ impl Entry {
         self.status == "published"
     }
 
+    /// Whether this catalog entry stores a unified `.lrplug` package.
+    pub fn is_unified(&self) -> bool {
+        self.format == FORMAT_UNIFIED
+    }
+
+    /// Whether this catalog entry stores a legacy `.lrexp` package.
+    pub fn is_legacy(&self) -> bool {
+        !self.is_unified()
+    }
+
     /// The catalog record, without the document body. The phone fetches the
     /// document separately so the catalog stays small on a slow link.
+    ///
+    /// Legacy entries keep the exact old field set. Unified entries use
+    /// [`Entry::unified_catalog_summary`] instead and never masquerade as a
+    /// legacy entry for old clients.
     fn summary(&self) -> Value {
+        if self.is_unified() {
+            return self.unified_catalog_summary();
+        }
+        self.legacy_summary()
+    }
+
+    /// The legacy `.lrexp` catalog record: field set and values unchanged.
+    fn legacy_summary(&self) -> Value {
         json!({
             "id": self.id,
             "version": self.version,
@@ -91,6 +177,137 @@ impl Entry {
             "artifact_url": format!("/api/v1/extensions/{}/{}/artifact", self.id, self.version),
             "document_url": format!("/api/v1/extensions/{}/{}/document", self.id, self.version),
         })
+    }
+
+    /// The public summary of a published unified package (opt-in catalog
+    /// `unified[]`): public metadata and component declarations only, never a
+    /// document body, server path or key.
+    fn unified_catalog_summary(&self) -> Value {
+        let Some(manifest) = entry_manifest(self) else {
+            // A published entry always carries a validated manifest. Keep the
+            // response honest and minimal if the catalog was edited by hand.
+            return json!({
+                "id": self.id,
+                "version": self.version,
+                "format": FORMAT_UNIFIED,
+                "kind": self.kind,
+                "digest": self.digest,
+                "bytes": self.bytes,
+                "status": self.status,
+                "published_at": self.published_at,
+                "published_by": self.published_by,
+                "artifact_url": artifact_url(&self.id, &self.version),
+                "preview_url": PREVIEW_URL,
+                "components": [],
+            });
+        };
+        let mut components: Vec<Value> = manifest
+            .components
+            .iter()
+            .map(unified_component_summary)
+            .collect();
+        components.sort_by(|left, right| {
+            left["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(right["id"].as_str().unwrap_or(""))
+        });
+        let mut roles: Vec<PackageRole> = manifest
+            .components
+            .iter()
+            .flat_map(|component| component.roles.iter().copied())
+            .collect();
+        roles.sort();
+        roles.dedup();
+        let roles: Vec<&str> = roles.iter().map(PackageRole::as_str).collect();
+        let mut permissions: Vec<String> = manifest
+            .components
+            .iter()
+            .flat_map(|component| component.permissions.iter().map(|item| item.name.clone()))
+            .collect();
+        permissions.sort();
+        permissions.dedup();
+        let mut conflicts = manifest.conflicts.clone();
+        conflicts.sort_by(|left, right| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| left.range.cmp(&right.range))
+        });
+        let conflicts: Vec<Value> = conflicts
+            .iter()
+            .map(|conflict| serde_json::to_value(conflict).unwrap_or(Value::Null))
+            .collect();
+        let kind = unified_kind(&manifest);
+        let format = manifest.format.clone();
+        let format_version = manifest.format_version;
+        json!({
+            "id": self.id,
+            "version": self.version,
+            "format": format,
+            "format_version": format_version,
+            "kind": kind,
+            "digest": self.digest,
+            "bytes": self.bytes,
+            "name": manifest.name,
+            "description": manifest.description,
+            "publisher": manifest.publisher,
+            "license": manifest.license,
+            "roles": roles,
+            "permissions": permissions,
+            "conflicts": conflicts,
+            "components": components,
+            "status": self.status,
+            "published_at": self.published_at,
+            "published_by": self.published_by,
+            "artifact_url": artifact_url(&self.id, &self.version),
+            "preview_url": PREVIEW_URL,
+        })
+    }
+
+    /// The administrator-facing summary of a unified entry: the public summary
+    /// plus the old admin fields (filled sensibly) and the signature state.
+    /// The returned object is also what publish/withdraw return as `entry`.
+    fn unified_admin_summary(&self, signature_state: &str) -> Value {
+        let manifest = entry_manifest(self);
+        let mut summary = self.unified_catalog_summary();
+        let (capabilities, platforms) = match &manifest {
+            Some(manifest) => {
+                let mut capabilities: Vec<String> = manifest
+                    .components
+                    .iter()
+                    .flat_map(|component| {
+                        component
+                            .requires
+                            .iter()
+                            .map(|requirement| requirement.capability.clone())
+                    })
+                    .collect();
+                capabilities.sort();
+                capabilities.dedup();
+                let mut platforms: Vec<String> = manifest
+                    .components
+                    .iter()
+                    .filter_map(|component| component.platforms.as_ref())
+                    .flatten()
+                    .cloned()
+                    .collect();
+                platforms.sort();
+                platforms.dedup();
+                (capabilities, platforms)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let object = summary.as_object_mut().expect("summary is an object");
+        object.insert("signature".to_string(), json!(signature_state));
+        object.insert("capabilities".to_string(), json!(capabilities));
+        object.insert("requires".to_string(), json!([]));
+        object.insert("platforms".to_string(), json!(platforms));
+        object.insert("host".to_string(), Value::Null);
+        object.insert("icon".to_string(), Value::Null);
+        object.insert("has_icon".to_string(), json!(false));
+        object.insert("members".to_string(), json!([]));
+        object.insert("withdrawn_at".to_string(), json!(self.withdrawn_at));
+        summary
     }
 }
 
@@ -187,6 +404,22 @@ impl Store {
             .join(format!("{version}.lrexp"))
     }
 
+    /// On-disk path of a unified `.lrplug` package.
+    pub fn unified_package_path(&self, id: &str, version: &str) -> PathBuf {
+        self.packages_dir()
+            .join(id)
+            .join(format!("{version}.lrplug"))
+    }
+
+    /// On-disk path of the stored bytes for an entry, chosen by its format.
+    fn entry_package_path(&self, entry: &Entry) -> PathBuf {
+        if entry.is_unified() {
+            self.unified_package_path(&entry.id, &entry.version)
+        } else {
+            self.package_path(&entry.id, &entry.version)
+        }
+    }
+
     /// Read the catalog, creating the server's stable identity on first use.
     pub fn read(&self) -> Result<Catalog, ApiError> {
         let path = self.catalog_path();
@@ -236,12 +469,44 @@ impl Store {
         Ok(id)
     }
 
-    /// Verify and publish a package body.
+    /// Verify and publish a package body (legacy-compatible entry point: no
+    /// detached signature and no trusted publisher keys).
     pub fn publish(&self, bytes: &[u8], actor: &str, replace: bool) -> Result<Entry, ApiError> {
+        self.publish_with_signature(
+            bytes,
+            actor,
+            replace,
+            None,
+            &[],
+            localreel_kernel::time::now_secs(),
+        )
+    }
+
+    /// Verify and publish a package body, dispatching on the package format.
+    ///
+    /// Legacy `.lrexp` uploads keep the old loader and error text; unified
+    /// `.lrplug` uploads are fully validated by `localreel_package::inspect_bytes`
+    /// and, when a detached signature is supplied, it must verify against
+    /// `publishers` before anything is written. `now` is the evaluation time
+    /// for publisher key expiry.
+    pub fn publish_with_signature(
+        &self,
+        bytes: &[u8],
+        actor: &str,
+        replace: bool,
+        signature: Option<&str>,
+        publishers: &[PluginPublisherConfig],
+        now: i64,
+    ) -> Result<Entry, ApiError> {
         if bytes.is_empty() {
             return Err(ApiError::bad_request("the request body is empty"));
         }
-        if bytes.len() as u64 > localreel_experience::manifest::MAX_PACKAGE_BYTES {
+        let format = upload_format(bytes);
+        let limit = match format {
+            UploadFormat::Unified => localreel_package::MAX_PACKAGE_BYTES,
+            UploadFormat::Legacy => localreel_experience::manifest::MAX_PACKAGE_BYTES,
+        };
+        if bytes.len() as u64 > limit {
             return Err(ApiError::payload_too_large(
                 "the package is larger than the limit",
             ));
@@ -251,10 +516,15 @@ impl Store {
         let temporary = self
             .root
             .join(".uploads")
-            .join(format!("{}.lrexp", uuid::Uuid::new_v4()));
+            .join(format!("{}.upload", uuid::Uuid::new_v4()));
         std::fs::write(&temporary, bytes)
             .map_err(|error| ApiError::internal(format!("cannot store the upload: {error}")))?;
-        let result = self.publish_file(&temporary, actor, replace);
+        let result = match format {
+            UploadFormat::Unified => {
+                self.publish_unified_file(&temporary, actor, replace, signature, publishers, now)
+            }
+            UploadFormat::Legacy => self.publish_file(&temporary, actor, replace),
+        };
         let _ = std::fs::remove_file(&temporary);
         result
     }
@@ -271,21 +541,13 @@ impl Store {
 
         let _guard = self.lock.lock().expect("extension catalog mutex");
         let mut catalog = self.read()?;
-        if let Some(existing) = catalog.find(&package.manifest.id, &package.manifest.version) {
-            if existing.digest == package.digest {
-                // Publishing the same bytes again is idempotent: the console can
-                // retry a request whose answer it never saw. A withdrawn version
-                // is the exception: the same bytes go back on the shelf, with a
-                // new revision, so a phone that missed the withdrawal recovers.
-                if existing.is_published() {
-                    return Ok(existing.clone());
-                }
-            } else if !replace {
-                return Err(ApiError::conflict(format!(
-                    "{} {} is already published with a different digest; replace it explicitly",
-                    existing.id, existing.version
-                ))
-                .with_message_key("apiError.extensionVersionConflict"));
+        let previous = catalog
+            .find(&package.manifest.id, &package.manifest.version)
+            .cloned();
+        if let Some(existing) = &previous {
+            match existing_decision(existing, FORMAT_LEGACY, &package.digest, replace)? {
+                ExistingAction::ReturnExisting => return Ok(existing.clone()),
+                ExistingAction::Replace => {}
             }
         }
 
@@ -312,6 +574,8 @@ impl Store {
             published_by: actor.to_string(),
             status: "published".to_string(),
             withdrawn_at: None,
+            format: FORMAT_LEGACY.to_string(),
+            signature: None,
         };
         catalog
             .entries
@@ -325,6 +589,118 @@ impl Store {
         });
         catalog.bump("published", &entry.id, &entry.version, now);
         self.write(&catalog)?;
+        // A replaced unified file is removed only after the catalog points at
+        // the legacy package, so a failed write never leaves a dangling entry.
+        if let Some(previous) = previous {
+            if previous.is_unified() {
+                let old_path = self.unified_package_path(&previous.id, &previous.version);
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
+        Ok(entry)
+    }
+
+    fn publish_unified_file(
+        &self,
+        path: &Path,
+        actor: &str,
+        replace: bool,
+        signature: Option<&str>,
+        publishers: &[PluginPublisherConfig],
+        now: i64,
+    ) -> Result<Entry, ApiError> {
+        let bytes = std::fs::read(path).map_err(|error| {
+            tracing::error!(error = %error, "cannot read the uploaded unified package");
+            ApiError::internal("cannot read the uploaded package")
+        })?;
+        let parsed = localreel_package::inspect_bytes(&bytes).map_err(unified_invalid)?;
+        if parsed.format != PackageFormat::Unified {
+            return Err(unified_invalid(localreel_package::PackageError::new(
+                "format_unsupported",
+                "the upload is not a unified package",
+            )));
+        }
+        let manifest = parsed
+            .manifest
+            .clone()
+            .ok_or_else(|| ApiError::internal("the validated unified package has no manifest"))?;
+        let signature_hex = signature
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(signature) = &signature_hex {
+            let state = signature_state_for_digest(
+                &parsed.digest,
+                &manifest.publisher,
+                Some(signature),
+                publishers,
+                now,
+            );
+            if state != "verified" {
+                return Err(unified_signature_rejected(state));
+            }
+        }
+        let manifest_value = serde_json::to_value(&manifest)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let size = bytes.len() as u64;
+
+        let _guard = self.lock.lock().expect("extension catalog mutex");
+        let mut catalog = self.read()?;
+        let previous = catalog.find(&manifest.id, &manifest.version).cloned();
+        if let Some(existing) = &previous {
+            match existing_decision(existing, FORMAT_UNIFIED, &parsed.digest, replace)? {
+                ExistingAction::ReturnExisting => return Ok(existing.clone()),
+                ExistingAction::Replace => {}
+            }
+        }
+
+        let destination = self.unified_package_path(&manifest.id, &manifest.version);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ApiError::internal(format!("cannot create the package directory: {error}"))
+            })?;
+        }
+        // Copy rather than rename: the upload may be on another volume.
+        std::fs::copy(path, &destination).map_err(|error| {
+            tracing::error!(error = %error, "cannot store the unified package");
+            ApiError::internal("cannot store the package")
+        })?;
+
+        let entry = Entry {
+            id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            kind: unified_kind(&manifest).to_string(),
+            digest: parsed.digest.clone(),
+            bytes: size,
+            manifest: manifest_value,
+            document: Value::Null,
+            published_at: now,
+            published_by: actor.to_string(),
+            status: "published".to_string(),
+            withdrawn_at: None,
+            format: FORMAT_UNIFIED.to_string(),
+            signature: signature_hex,
+        };
+        catalog
+            .entries
+            .retain(|item| !(item.id == entry.id && item.version == entry.version));
+        catalog.entries.push(entry.clone());
+        catalog.entries.sort_by(|a, b| {
+            a.id.cmp(&b.id).then_with(|| {
+                localreel_experience::semver::Version::parse(&a.version)
+                    .cmp(&localreel_experience::semver::Version::parse(&b.version))
+            })
+        });
+        catalog.bump("published", &entry.id, &entry.version, now);
+        self.write(&catalog)?;
+        // A replaced legacy file is removed only after the catalog points at
+        // the unified package, so a failed write never leaves a dangling entry.
+        if let Some(previous) = previous {
+            if previous.format != FORMAT_UNIFIED {
+                let old_path = self.package_path(&previous.id, &previous.version);
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
         Ok(entry)
     }
 
@@ -363,9 +739,16 @@ impl Store {
         let now = localreel_kernel::time::now_secs();
         catalog.bump("removed", id, version, now);
         self.write(&catalog)?;
-        let path = self.package_path(id, version);
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        // One `(id, version)` key can only have one stored format at a time;
+        // remove both candidate files so a replaced format never leaves an
+        // orphan behind.
+        for path in [
+            self.package_path(id, version),
+            self.unified_package_path(id, version),
+        ] {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok(())
     }
@@ -380,7 +763,7 @@ impl Store {
                 "extension {id} {version} was withdrawn"
             )));
         }
-        let path = self.package_path(id, version);
+        let path = self.entry_package_path(entry);
         if !path.exists() {
             return Err(ApiError::internal(format!(
                 "the published package {id} {version} is missing from disk"
@@ -397,6 +780,13 @@ impl Store {
         if !entry.is_published() {
             return Err(ApiError::not_found(format!(
                 "extension {id} {version} was withdrawn"
+            )));
+        }
+        if entry.is_unified() {
+            // Old clients must not mistake a unified package for a legacy one;
+            // the legacy `/document` route only serves `.lrexp` entries.
+            return Err(ApiError::not_found(format!(
+                "extension {id} {version} has no legacy document"
             )));
         }
         Ok(entry.document.clone())
@@ -417,10 +807,168 @@ impl Store {
                 "extension {id} {version} was withdrawn"
             )));
         }
+        if entry.is_unified() {
+            // Legacy assets are resources of an `.lrexp`; unified assets are
+            // served per component under `/components/:component/assets/*path`.
+            return Err(ApiError::not_found(format!(
+                "extension {id} {version} has no legacy assets"
+            )));
+        }
         let package_path = self.package_path(id, version);
         let bytes = localreel_experience::read_resource(&package_path, path)
             .map_err(|_| ApiError::not_found(format!("asset {path}")))?;
         Ok((bytes, mime_of(path)))
+    }
+
+    /// A published entry by key: 404 when it does not exist or was withdrawn.
+    fn published_entry(&self, id: &str, version: &str) -> Result<Entry, ApiError> {
+        let catalog = self.read()?;
+        let Some(entry) = catalog.find(id, version) else {
+            return Err(ApiError::not_found(format!("extension {id} {version}")));
+        };
+        if !entry.is_published() {
+            return Err(ApiError::not_found(format!(
+                "extension {id} {version} was withdrawn"
+            )));
+        }
+        Ok(entry.clone())
+    }
+
+    /// Read and re-verify the stored bytes of a published unified entry.
+    ///
+    /// The catalog digest is authoritative: bytes on disk that no longer match
+    /// it (or no longer inspect as a unified package) are a server-side
+    /// inconsistency and never get served.
+    fn read_published_unified(
+        &self,
+        entry: &Entry,
+    ) -> Result<(Vec<u8>, localreel_package::ParsedPackage), ApiError> {
+        let path = self.entry_package_path(entry);
+        let bytes = std::fs::read(&path).map_err(|error| {
+            tracing::error!(error = %error, id = %entry.id, version = %entry.version, "the published unified package is missing");
+            ApiError::internal("the published package is unavailable")
+        })?;
+        let parsed = localreel_package::inspect_bytes(&bytes).map_err(|error| {
+            tracing::error!(error = %error, id = %entry.id, version = %entry.version, "the published unified package no longer validates");
+            ApiError::internal("the published package is damaged")
+        })?;
+        if parsed.format != PackageFormat::Unified || parsed.digest != entry.digest {
+            tracing::error!(id = %entry.id, version = %entry.version, "the published unified package does not match its catalog digest");
+            return Err(ApiError::internal(
+                "the published package does not match its recorded digest",
+            ));
+        }
+        Ok((bytes, parsed))
+    }
+
+    /// The declarative document of one component of a published unified package.
+    ///
+    /// Only unified packages, only published entries and only declarative
+    /// components are served. The bytes are the component's `entry.path` member
+    /// as published; the document was validated against the old experience
+    /// document rules at publish time and is checked again here.
+    pub fn component_document(
+        &self,
+        id: &str,
+        version: &str,
+        component: &str,
+    ) -> Result<Vec<u8>, ApiError> {
+        let entry = self.published_entry(id, version)?;
+        if !entry.is_unified() {
+            return Err(ApiError::not_found(format!(
+                "extension {id} {version} has no unified components"
+            )));
+        }
+        let (bytes, parsed) = self.read_published_unified(&entry)?;
+        let manifest = parsed
+            .manifest
+            .as_ref()
+            .ok_or_else(|| ApiError::internal("the published package has no manifest"))?;
+        let Some(definition) = manifest
+            .components
+            .iter()
+            .find(|candidate| candidate.id == component)
+        else {
+            return Err(ApiError::not_found(format!(
+                "component {component} of extension {id} {version}"
+            )));
+        };
+        if definition.runtime != RuntimeKind::Declarative {
+            return Err(ApiError::not_found(format!(
+                "component {component} of extension {id} {version} has no declarative document"
+            )));
+        }
+        let Some(path) = definition.entry.path.as_deref() else {
+            return Err(ApiError::internal(
+                "the declarative component has no document entry",
+            ));
+        };
+        let document_bytes =
+            localreel_package::read_member_bytes(&bytes, path).map_err(|error| {
+                tracing::error!(error = %error, id = %id, version = %version, component = %component, "cannot read the published component document");
+                ApiError::internal("the published component document is unavailable")
+            })?;
+        let document = localreel_experience::Document::parse(&document_bytes).map_err(|error| {
+            tracing::error!(error = %error.wire(), id = %id, version = %version, component = %component, "the published component document no longer validates");
+            ApiError::internal("the published component document is invalid")
+        })?;
+        if document.id != definition.id {
+            return Err(ApiError::internal(
+                "the published component document does not match its component id",
+            ));
+        }
+        Ok(document_bytes)
+    }
+
+    /// One manifest-listed member of a declarative component of a published
+    /// unified package.
+    ///
+    /// `path` is the package-relative member path verbatim (for example
+    /// `assets/logo.png`). It must be a safe relative path listed in
+    /// `manifest.files`; unlisted or unsafe paths are a plain 404 so the route
+    /// never confirms what else exists inside the archive. The member is read
+    /// in memory and never extracted to disk.
+    pub fn component_asset(
+        &self,
+        id: &str,
+        version: &str,
+        component: &str,
+        path: &str,
+    ) -> Result<(Vec<u8>, String), ApiError> {
+        let entry = self.published_entry(id, version)?;
+        if !entry.is_unified() {
+            return Err(ApiError::not_found(format!(
+                "extension {id} {version} has no unified components"
+            )));
+        }
+        let (bytes, parsed) = self.read_published_unified(&entry)?;
+        let manifest = parsed
+            .manifest
+            .as_ref()
+            .ok_or_else(|| ApiError::internal("the published package has no manifest"))?;
+        let Some(definition) = manifest
+            .components
+            .iter()
+            .find(|candidate| candidate.id == component)
+        else {
+            return Err(ApiError::not_found(format!(
+                "component {component} of extension {id} {version}"
+            )));
+        };
+        if definition.runtime != RuntimeKind::Declarative {
+            return Err(ApiError::not_found(format!(
+                "component {component} of extension {id} {version} has no declarative assets"
+            )));
+        }
+        let member = localreel_package::read_member_bytes(&bytes, path).map_err(|error| {
+            if matches!(error.code, "file_not_listed" | "unsafe_path") {
+                ApiError::not_found(format!("asset {path}"))
+            } else {
+                tracing::error!(error = %error, id = %id, version = %version, component = %component, "cannot read a published component asset");
+                ApiError::internal("the published asset is unavailable")
+            }
+        })?;
+        Ok((member, member_mime_of(path)))
     }
 
     /// Versions of one package, newest first, including withdrawn ones.
@@ -465,6 +1013,578 @@ fn mime_of(path: &str) -> String {
     .to_string()
 }
 
+/// Public URL of the unified preview endpoint, advertised in unified summaries.
+const PREVIEW_URL: &str = "/api/v1/extensions/preview";
+
+fn artifact_url(id: &str, version: &str) -> String {
+    format!("/api/v1/extensions/{id}/{version}/artifact")
+}
+
+fn entry_manifest(entry: &Entry) -> Option<localreel_package::Manifest> {
+    serde_json::from_value::<localreel_package::Manifest>(entry.manifest.clone()).ok()
+}
+
+/// Classification used in unified summaries: a package with any declarative
+/// component is an experience, anything else is a plugin package.
+fn unified_kind(manifest: &localreel_package::Manifest) -> &'static str {
+    if manifest
+        .components
+        .iter()
+        .any(|component| component.runtime == RuntimeKind::Declarative)
+    {
+        "experience"
+    } else {
+        "plugin"
+    }
+}
+
+fn runtime_label(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Process => "process",
+        RuntimeKind::Declarative => "declarative",
+        RuntimeKind::Web => "web",
+    }
+}
+
+/// One component in a unified summary: public declaration data only. The
+/// `entry` (relative file paths) is deliberately not exposed in catalog or
+/// admin summaries; component documents/assets have their own routes.
+fn unified_component_summary(component: &localreel_package::Component) -> Value {
+    let mut roles: Vec<PackageRole> = component.roles.clone();
+    roles.sort();
+    roles.dedup();
+    let roles: Vec<&str> = roles.iter().map(PackageRole::as_str).collect();
+    let mut permissions: Vec<String> = component
+        .permissions
+        .iter()
+        .map(|permission| permission.name.clone())
+        .collect();
+    permissions.sort();
+    permissions.dedup();
+    // `capabilities` is the required capability names, the same meaning the
+    // legacy catalog gives that field; `requires` carries the full ranges.
+    let mut capabilities: Vec<String> = component
+        .requires
+        .iter()
+        .map(|requirement| requirement.capability.clone())
+        .collect();
+    capabilities.sort();
+    capabilities.dedup();
+    let mut requires: Vec<&localreel_package::Requirement> = component.requires.iter().collect();
+    requires.sort_by(|left, right| {
+        left.capability
+            .cmp(&right.capability)
+            .then_with(|| left.range.cmp(&right.range))
+    });
+    let requires: Vec<Value> = requires
+        .iter()
+        .map(|requirement| serde_json::to_value(requirement).unwrap_or(Value::Null))
+        .collect();
+    let mut provides: Vec<&localreel_package::ProvidedCapability> =
+        component.provides.iter().collect();
+    provides.sort_by(|left, right| {
+        left.capability
+            .cmp(&right.capability)
+            .then_with(|| left.version.cmp(&right.version))
+    });
+    let provides: Vec<Value> = provides
+        .iter()
+        .map(|provided| serde_json::to_value(provided).unwrap_or(Value::Null))
+        .collect();
+    let mut conflicts: Vec<&localreel_package::Conflict> = component.conflicts.iter().collect();
+    conflicts.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| left.range.cmp(&right.range))
+    });
+    let conflicts: Vec<Value> = conflicts
+        .iter()
+        .map(|conflict| serde_json::to_value(conflict).unwrap_or(Value::Null))
+        .collect();
+    let mut summary = json!({
+        "id": component.id,
+        "group": component.group,
+        "required": component.required,
+        "roles": roles,
+        "runtime": runtime_label(component.runtime),
+        "host_api": { "min": component.host_api.min, "max": component.host_api.max },
+        "permissions": permissions,
+        "capabilities": capabilities,
+        "requires": requires,
+        "provides": provides,
+        "conflicts": conflicts,
+    });
+    if let Some(title) = &component.title {
+        summary["title"] = serde_json::to_value(title).unwrap_or(Value::Null);
+    }
+    if let Some(description) = &component.description {
+        summary["description"] = serde_json::to_value(description).unwrap_or(Value::Null);
+    }
+    if let Some(platforms) = &component.platforms {
+        summary["platforms"] = json!(platforms);
+    }
+    if let Some(arch) = &component.arch {
+        summary["arch"] = json!(arch);
+    }
+    summary
+}
+
+/// How an uploaded package body should be routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadFormat {
+    Unified,
+    Legacy,
+}
+
+/// Classify an upload without trusting the file name.
+///
+/// Only a manifest that clearly declares the unified `format` goes through the
+/// unified inspector; everything else keeps the old `.lrexp` loader so legacy
+/// error text and behavior do not drift.
+fn upload_format(bytes: &[u8]) -> UploadFormat {
+    match localreel_package::detect_format(bytes) {
+        Ok(PackageFormat::Unified) => UploadFormat::Unified,
+        Ok(_) => UploadFormat::Legacy,
+        // `format` combined with a legacy marker is a malformed unified
+        // manifest: report the unified reason code, not a legacy schema error.
+        Err(error) if error.code == "format_conflict" => UploadFormat::Unified,
+        Err(_) => UploadFormat::Legacy,
+    }
+}
+
+enum ExistingAction {
+    ReturnExisting,
+    Replace,
+}
+
+/// Decide what publishing `(id, version)` does when the key already exists.
+///
+/// The existing legacy rules are preserved: same bytes again is idempotent;
+/// a different digest needs `replace=true`; a withdrawn version is restored.
+/// A unified package never silently replaces a legacy entry (or the reverse):
+/// crossing formats always needs `replace=true`.
+fn existing_decision(
+    existing: &Entry,
+    format: &str,
+    digest: &str,
+    replace: bool,
+) -> Result<ExistingAction, ApiError> {
+    if existing.format != format {
+        if replace {
+            return Ok(ExistingAction::Replace);
+        }
+        return Err(ApiError::conflict(format!(
+            "{} {} is already published as {}; replace it explicitly to publish it as {}",
+            existing.id,
+            existing.version,
+            format_label(&existing.format),
+            format_label(format),
+        ))
+        .with_message_key("apiError.extensionVersionConflict"));
+    }
+    if existing.digest == digest {
+        // Publishing the same bytes again is idempotent: the console can retry
+        // a request whose answer it never saw. A withdrawn version is the
+        // exception: the same bytes go back on the shelf, with a new revision,
+        // so a phone that missed the withdrawal recovers.
+        if existing.is_published() {
+            return Ok(ExistingAction::ReturnExisting);
+        }
+        return Ok(ExistingAction::Replace);
+    }
+    if replace {
+        return Ok(ExistingAction::Replace);
+    }
+    Err(ApiError::conflict(format!(
+        "{} {} is already published with a different digest; replace it explicitly",
+        existing.id, existing.version
+    ))
+    .with_message_key("apiError.extensionVersionConflict"))
+}
+
+fn format_label(format: &str) -> &'static str {
+    if format == FORMAT_UNIFIED {
+        "a unified .lrplug package"
+    } else {
+        "a legacy .lrexp package"
+    }
+}
+
+fn unified_invalid(error: localreel_package::PackageError) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "extension_invalid",
+        error.to_string(),
+    )
+    .with_message_key("apiError.extensionInvalid")
+}
+
+/// Evaluate a detached signature over a catalog digest with the configured
+/// trusted publisher keys, using the same precedence as `preview_with_trust`.
+///
+/// Returns one of `unverified`, `verified`, `invalid`, `key_unknown`,
+/// `key_revoked` or `key_expired`. `None` (unsigned) is always `unverified`:
+/// T11 allows administrator-published unsigned packages and reports the state
+/// honestly; only a *supplied* signature that fails is rejected at publish.
+fn signature_state_for_digest(
+    digest: &str,
+    publisher: &str,
+    signature: Option<&str>,
+    publishers: &[PluginPublisherConfig],
+    now: i64,
+) -> &'static str {
+    let Some(signature) = signature else {
+        return "unverified";
+    };
+    let mut any_active = false;
+    let mut any_revoked = false;
+    let mut any_expired = false;
+    let mut valid_active = false;
+    let mut valid_revoked = false;
+    let mut valid_expired = false;
+    for key in publishers.iter().filter(|key| key.id == publisher) {
+        let expired = key.not_after.is_some_and(|not_after| not_after <= now);
+        let active = !key.revoked && !expired;
+        let valid =
+            localreel_package::verify_digest_signature(digest, signature, &key.public_key).is_ok();
+        if key.revoked {
+            any_revoked = true;
+            valid_revoked |= valid;
+        }
+        if expired {
+            any_expired = true;
+            valid_expired |= valid;
+        }
+        if active {
+            any_active = true;
+            valid_active |= valid;
+        }
+    }
+    if valid_active {
+        "verified"
+    } else if valid_revoked {
+        "key_revoked"
+    } else if valid_expired {
+        "key_expired"
+    } else if any_active {
+        "invalid"
+    } else if any_revoked {
+        "key_revoked"
+    } else if any_expired {
+        "key_expired"
+    } else {
+        "key_unknown"
+    }
+}
+
+fn entry_signature_state(
+    entry: &Entry,
+    publishers: &[PluginPublisherConfig],
+    now: i64,
+) -> &'static str {
+    if !entry.is_unified() {
+        return "not_applicable_legacy";
+    }
+    let publisher = entry_manifest(entry).map(|manifest| manifest.publisher);
+    match publisher {
+        Some(publisher) => signature_state_for_digest(
+            &entry.digest,
+            &publisher,
+            entry.signature.as_deref(),
+            publishers,
+            now,
+        ),
+        None => "unverified",
+    }
+}
+
+fn trust_keys(publishers: &[PluginPublisherConfig]) -> Vec<TrustedPublisherKey> {
+    publishers
+        .iter()
+        .map(|key| TrustedPublisherKey {
+            publisher: key.id.clone(),
+            public_key: key.public_key.clone(),
+            revoked: key.revoked,
+            not_after: key.not_after,
+        })
+        .collect()
+}
+
+/// The optional detached signature header on admin inspect/publish.
+fn normalized_signature(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get(SIGNATURE_HEADER) else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| ApiError::bad_request("the detached signature header is not valid ASCII"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+fn unified_signature_rejected(state: &'static str) -> ApiError {
+    let (code, message) = match state {
+        "key_unknown" => (
+            "signature_key_unknown",
+            "no trusted publisher key is configured for the package publisher",
+        ),
+        "key_revoked" => (
+            "signature_key_revoked",
+            "the publisher key that signed the package is revoked",
+        ),
+        "key_expired" => (
+            "signature_key_expired",
+            "the publisher key that signed the package has expired",
+        ),
+        _ => (
+            "signature_invalid",
+            "the detached signature does not verify against the package digest",
+        ),
+    };
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "extension_invalid",
+        format!("{code}: {message}"),
+    )
+    .with_message_key("apiError.extensionInvalid")
+}
+
+/// Admin-facing summary for one catalog entry: legacy summaries stay exactly
+/// as they were; unified summaries add the unified fields and signature state.
+fn admin_summary(entry: &Entry, publishers: &[PluginPublisherConfig], now: i64) -> Value {
+    if entry.is_unified() {
+        entry.unified_admin_summary(entry_signature_state(entry, publishers, now))
+    } else {
+        entry.summary()
+    }
+}
+
+/// Inspect a unified `.lrplug` upload without touching the catalog.
+///
+/// Full library validation runs (manifest, complete file list, digests,
+/// declarative documents, limits). A supplied detached signature is evaluated
+/// and reported as its state; invalid signatures are rejected by `publish`,
+/// not by inspect, so the console can show the state before deciding.
+fn inspect_unified(
+    state: &AppState,
+    bytes: &[u8],
+    signature: Option<&str>,
+) -> Result<Value, ApiError> {
+    let parsed = localreel_package::inspect_bytes(bytes).map_err(unified_invalid)?;
+    if parsed.format != PackageFormat::Unified {
+        return Err(unified_invalid(localreel_package::PackageError::new(
+            "format_unsupported",
+            "the upload is not a unified package",
+        )));
+    }
+    let manifest = parsed
+        .manifest
+        .clone()
+        .ok_or_else(|| ApiError::internal("the validated unified package has no manifest"))?;
+    let signature_hex = signature
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let now = localreel_kernel::time::now_secs();
+    let signature_state = signature_state_for_digest(
+        &parsed.digest,
+        &manifest.publisher,
+        signature_hex.as_deref(),
+        &state.config.publishers,
+        now,
+    );
+    let kind = unified_kind(&manifest);
+    let mut components = manifest.components.clone();
+    components.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut files = manifest.files.clone();
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let manifest_value =
+        serde_json::to_value(&manifest).map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(json!({
+        "format": manifest.format,
+        "format_version": manifest.format_version,
+        "origin": "localreel.package/v1",
+        "id": manifest.id,
+        "version": manifest.version,
+        "kind": kind,
+        "publisher": manifest.publisher,
+        "license": manifest.license,
+        "digest": parsed.digest,
+        "bytes": bytes.len(),
+        "signature": signature_state,
+        "manifest": manifest_value,
+        "components": components,
+        "files": files,
+        "document": Value::Null,
+    }))
+}
+
+/// Content types for unified component assets: media and fonts get a useful
+/// type; everything else (including HTML and scripts) stays opaque so nothing
+/// is ever served as active content from the API origin.
+fn member_mime_of(path: &str) -> String {
+    match path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "json" => "application/json",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "css" => "text/css",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// Preview request body: exactly `{id, version, environment}`; unknown fields
+/// (including a client-supplied digest, publisher, grants or token) are refused.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewRequest {
+    id: String,
+    version: String,
+    environment: Environment,
+}
+
+/// Upper bounds on the device-provided environment snapshot. The body size
+/// limit already bounds raw memory; these keep the preview computation bounded
+/// and make oversized snapshots a clear 400 instead of a slow request.
+fn validate_preview_environment(environment: &Environment) -> Result<(), ApiError> {
+    let checks = [
+        (
+            "host_capabilities",
+            environment.host_capabilities.len(),
+            MAX_PREVIEW_HOST_CAPABILITIES,
+        ),
+        (
+            "paired_services",
+            environment.paired_services.len(),
+            MAX_PREVIEW_PAIRED_SERVICES,
+        ),
+        (
+            "installed",
+            environment.installed.len(),
+            MAX_PREVIEW_INSTALLED,
+        ),
+        ("grants", environment.grants.len(), MAX_PREVIEW_GRANTS),
+        (
+            "permission_decisions.denied",
+            environment.permission_decisions.denied.len(),
+            MAX_PREVIEW_DENIED,
+        ),
+        (
+            "supported_runtimes",
+            environment.supported_runtimes.len(),
+            MAX_PREVIEW_RUNTIMES,
+        ),
+    ];
+    for (name, len, limit) in checks {
+        if len > limit {
+            return Err(ApiError::bad_request(format!(
+                "preview environment {name} has {len} entries; the limit is {limit}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The pure preview computation: read the published unified package, rebuild
+/// the trust input from the catalog (digest pin, stored optional signature,
+/// configured publisher keys, current time) and evaluate it with T15
+/// `preview_with_trust`. Nothing is written, installed, granted or persisted.
+fn preview_report(
+    state: &AppState,
+    id: &str,
+    version: &str,
+    environment: Environment,
+) -> Result<Preview, ApiError> {
+    let catalog = state.extensions.read()?;
+    let Some(entry) = catalog.find(id, version) else {
+        return Err(ApiError::not_found(format!("extension {id} {version}")));
+    };
+    if !entry.is_published() {
+        return Err(ApiError::not_found(format!(
+            "extension {id} {version} was withdrawn"
+        )));
+    }
+    if !entry.is_unified() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "extension_not_unified",
+            format!(
+                "extension {id} {version} is a legacy .lrexp package; unified preview only serves published unified packages"
+            ),
+        ));
+    }
+    let entry = entry.clone();
+    let (_bytes, parsed) = state.extensions.read_published_unified(&entry)?;
+    let manifest = parsed
+        .manifest
+        .as_ref()
+        .ok_or_else(|| ApiError::internal("the published package has no manifest"))?;
+    let now = localreel_kernel::time::now_secs();
+    let trust = Trust {
+        expected_digest: Some(entry.digest.clone()),
+        signature: entry.signature.clone(),
+        publisher: Some(manifest.publisher.clone()),
+        keys: trust_keys(&state.config.publishers),
+        now: Some(now),
+    };
+    localreel_package::preview_with_trust(&parsed, &environment, Some(&trust))
+        .map_err(|error| preview_failure(&entry.id, &entry.version, error))
+}
+
+/// Map a T15 preview failure onto the HTTP contract.
+///
+/// Only failures caused by the request or the device-provided environment are
+/// 4xx; a failure that means the server's own stored package cannot be
+/// evaluated stays 500 and is logged. Keeping this mapping in one place means a
+/// new T15 error code is classified deliberately instead of surfacing as an
+/// internal error:
+///
+/// - `version_invalid`: the environment's `host_api` is not a version → 400
+///   `bad_request`;
+/// - `capability_reserved`: a component provides a capability the device
+///   reports as host-provided (for example Android sends its full capability
+///   set) → 409 `extension_capability_reserved`;
+/// - anything else (for example a catalog digest that no longer matches the
+///   stored package, or a permission scope that should have been rejected at
+///   publish time) is a server/package inconsistency → 500 `internal`.
+fn preview_failure(id: &str, version: &str, error: localreel_package::PackageError) -> ApiError {
+    match error.code {
+        "version_invalid" => ApiError::bad_request(format!(
+            "the preview environment is invalid: {}",
+            error.message
+        )),
+        "capability_reserved" => ApiError::new(
+            StatusCode::CONFLICT,
+            "extension_capability_reserved",
+            format!("capability_reserved: {}", error.message),
+        ),
+        _ => {
+            tracing::error!(error = %error, id = %id, version = %version, "the published package could not be previewed");
+            ApiError::internal("the published package could not be previewed")
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Viewer routes: any signed-in account.
 // ---------------------------------------------------------------------------
@@ -475,16 +1595,34 @@ pub struct CatalogQuery {
     platform: Option<String>,
     #[serde(default)]
     host_api: Option<String>,
+    /// Opt-in unified catalog: only `unified` is accepted.
+    #[serde(default)]
+    include: Option<String>,
 }
 
 pub fn viewer_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/extensions/catalog", get(catalog))
+        .route(
+            "/api/v1/extensions/preview",
+            // The route allows a little slack over the documented 1 MiB limit so
+            // the handler can answer a too-large request with the JSON error
+            // envelope instead of axum's plain-text body-limit rejection.
+            post(preview).layer(DefaultBodyLimit::max(MAX_PREVIEW_BODY_BYTES + 64 * 1024)),
+        )
         .route("/api/v1/extensions/events", get(events))
         .route("/api/v1/extensions/:id", get(versions))
         .route("/api/v1/extensions/:id/:version/artifact", get(artifact))
         .route("/api/v1/extensions/:id/:version/document", get(document))
         .route("/api/v1/extensions/:id/:version/assets/*path", get(asset))
+        .route(
+            "/api/v1/extensions/:id/:version/components/:component/document",
+            get(component_document),
+        )
+        .route(
+            "/api/v1/extensions/:id/:version/components/:component/assets/*path",
+            get(component_asset),
+        )
 }
 
 fn platform_of(query: &CatalogQuery) -> (&str, String) {
@@ -513,11 +1651,28 @@ async fn catalog(
     State(state): State<Arc<AppState>>,
     Query(query): Query<CatalogQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let include_unified = match query.include.as_deref() {
+        None => false,
+        Some("unified") => true,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "unsupported include value; only include=unified is available",
+            ));
+        }
+    };
     let catalog = state.extensions.read()?;
     let (platform, host_api) = platform_of(&query);
     let mut entries = Vec::new();
     let mut incompatible = Vec::new();
-    for entry in catalog.entries.iter().filter(|entry| entry.is_published()) {
+    // The legacy fields never list unified packages, with or without
+    // `include=unified`: old clients cannot be handed a package they would
+    // misinterpret. Unified packages only appear in `unified` /
+    // `unified_withdrawn` below.
+    for entry in catalog
+        .entries
+        .iter()
+        .filter(|entry| entry.is_legacy() && entry.is_published())
+    {
         match compatibility(entry, platform, &host_api) {
             None => entries.push(entry.summary()),
             Some(reason) => {
@@ -530,10 +1685,10 @@ async fn catalog(
     let withdrawn: Vec<Value> = catalog
         .entries
         .iter()
-        .filter(|entry| !entry.is_published())
+        .filter(|entry| entry.is_legacy() && !entry.is_published())
         .map(|entry| json!({ "id": entry.id, "version": entry.version, "at": entry.withdrawn_at }))
         .collect();
-    Ok(Json(json!({
+    let mut body = json!({
         "server_id": catalog.server_id,
         "revision": catalog.revision,
         "platform": platform,
@@ -541,7 +1696,26 @@ async fn catalog(
         "entries": entries,
         "incompatible": incompatible,
         "withdrawn": withdrawn,
-    })))
+    });
+    if include_unified {
+        let unified: Vec<Value> = catalog
+            .entries
+            .iter()
+            .filter(|entry| entry.is_unified() && entry.is_published())
+            .map(Entry::unified_catalog_summary)
+            .collect();
+        let unified_withdrawn: Vec<Value> = catalog
+            .entries
+            .iter()
+            .filter(|entry| entry.is_unified() && !entry.is_published())
+            .map(|entry| {
+                json!({ "id": entry.id, "version": entry.version, "at": entry.withdrawn_at })
+            })
+            .collect();
+        body["unified"] = json!(unified);
+        body["unified_withdrawn"] = json!(unified_withdrawn);
+    }
+    Ok(Json(body))
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,6 +1805,66 @@ async fn asset(
     Ok(response)
 }
 
+/// `POST /api/v1/extensions/preview`: pure device-environment evaluation of a
+/// published unified package. Any signed-in account may call it (admin
+/// included); it writes nothing and never records a device choice.
+async fn preview(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
+    if body.is_empty() {
+        return Err(ApiError::bad_request("the request body is empty"));
+    }
+    if body.len() > MAX_PREVIEW_BODY_BYTES {
+        return Err(ApiError::payload_too_large(format!(
+            "the preview request is larger than {MAX_PREVIEW_BODY_BYTES} bytes"
+        )));
+    }
+    let request: PreviewRequest = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("invalid preview request: {error}")))?;
+    validate_preview_environment(&request.environment)?;
+    let report = preview_report(&state, &request.id, &request.version, request.environment)?;
+    let mut response = Json(report).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `GET /api/v1/extensions/:id/:version/components/:component/document` for a
+/// published unified package's declarative component.
+async fn component_document(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, version, component)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let bytes = state
+        .extensions
+        .component_document(&id, &version, &component)?;
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// `GET /api/v1/extensions/:id/:version/components/:component/assets/*path`
+/// for a manifest-listed member of a published unified declarative component.
+async fn component_asset(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, version, component, path)): AxumPath<(String, String, String, String)>,
+) -> Result<Response, ApiError> {
+    let (bytes, mime) = state
+        .extensions
+        .component_asset(&id, &version, &component, &path)?;
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&mime) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
 // ---------------------------------------------------------------------------
 // Administrator routes.
 // ---------------------------------------------------------------------------
@@ -638,8 +1872,14 @@ async fn asset(
 pub fn admin_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/v1/admin/extensions", get(admin_list))
-        .route("/api/v1/admin/extensions/inspect", post(inspect))
-        .route("/api/v1/admin/extensions/publish", post(publish))
+        .route(
+            "/api/v1/admin/extensions/inspect",
+            post(inspect).layer(DefaultBodyLimit::max(UNIFIED_MAX_PACKAGE_BYTES)),
+        )
+        .route(
+            "/api/v1/admin/extensions/publish",
+            post(publish).layer(DefaultBodyLimit::max(UNIFIED_MAX_PACKAGE_BYTES)),
+        )
         .route(
             "/api/v1/admin/extensions/:id/:version/withdraw",
             post(withdraw),
@@ -649,17 +1889,42 @@ pub fn admin_routes() -> Router<Arc<AppState>> {
 
 async fn admin_list(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let catalog = state.extensions.read()?;
+    let now = localreel_kernel::time::now_secs();
     Ok(Json(json!({
         "server_id": catalog.server_id,
         "revision": catalog.revision,
-        "entries": catalog.entries.iter().map(Entry::summary).collect::<Vec<_>>(),
+        "entries": catalog
+            .entries
+            .iter()
+            .map(|entry| admin_summary(entry, &state.config.publishers, now))
+            .collect::<Vec<_>>(),
         "events": catalog.events.iter().rev().take(50).collect::<Vec<_>>(),
     })))
 }
 
-async fn inspect(body: Bytes) -> Result<Json<Value>, ApiError> {
+async fn inspect(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
     if body.is_empty() {
         return Err(ApiError::bad_request("the request body is empty"));
+    }
+    // Unified packages are inspected in memory by the library; the legacy
+    // `.lrexp` path below is unchanged.
+    if upload_format(&body) == UploadFormat::Unified {
+        if body.len() > UNIFIED_MAX_PACKAGE_BYTES {
+            return Err(ApiError::payload_too_large(
+                "the package is larger than the limit",
+            ));
+        }
+        let signature = normalized_signature(&headers)?;
+        return Ok(Json(inspect_unified(&state, &body, signature.as_deref())?));
+    }
+    if body.len() as u64 > localreel_experience::manifest::MAX_PACKAGE_BYTES {
+        return Err(ApiError::payload_too_large(
+            "the package is larger than the limit",
+        ));
     }
     // The same verification `publish` will run, without touching the catalog.
     // The caller gets the manifest, the document's shape and the digest, which
@@ -696,17 +1961,30 @@ async fn publish(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     Query(query): Query<PublishQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let actor = current.user.username.clone();
-    let entry = state.extensions.publish(&body, &actor, query.replace)?;
+    let signature = normalized_signature(&headers)?;
+    let now = localreel_kernel::time::now_secs();
+    let entry = state.extensions.publish_with_signature(
+        &body,
+        &actor,
+        query.replace,
+        signature.as_deref(),
+        &state.config.publishers,
+        now,
+    )?;
     tracing::info!(
         id = %entry.id,
         version = %entry.version,
         digest = %entry.digest,
+        format = %entry.format,
         "published an experience package"
     );
-    Ok(Json(json!({ "entry": entry.summary() })))
+    Ok(Json(json!({
+        "entry": admin_summary(&entry, &state.config.publishers, now),
+    })))
 }
 
 async fn withdraw(
@@ -716,7 +1994,13 @@ async fn withdraw(
 ) -> Result<Json<Value>, ApiError> {
     let entry = state.extensions.withdraw(&id, &version)?;
     tracing::info!(id = %id, version = %version, actor = %current.user.username, "withdrew an experience package");
-    Ok(Json(json!({ "entry": entry.summary() })))
+    Ok(Json(json!({
+        "entry": admin_summary(
+            &entry,
+            &state.config.publishers,
+            localreel_kernel::time::now_secs(),
+        ),
+    })))
 }
 
 async fn remove(

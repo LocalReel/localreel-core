@@ -12,11 +12,11 @@
 //! - playback sessions remember when a media item was last touched, and the
 //!   reaper cancels work nobody is watching any more.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use localreel_kernel::jobs::{Admission, JobCapacity, JobQueue};
+use localreel_media_playback::session::PlaybackSessionManager;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -50,18 +50,12 @@ pub struct ReapReport {
     pub canceled: usize,
 }
 
-struct Session {
-    kind: String,
-    job_id: Option<String>,
-    last_accessed: Instant,
-}
-
 /// The single transcode budget of this process.
 pub struct TranscodeGate {
     limit: usize,
     permits: Arc<Semaphore>,
-    idle: Duration,
-    sessions: Mutex<HashMap<i64, Session>>,
+    started: Instant,
+    sessions: Mutex<PlaybackSessionManager>,
 }
 
 impl TranscodeGate {
@@ -70,9 +64,15 @@ impl TranscodeGate {
         Self {
             limit,
             permits: Arc::new(Semaphore::new(limit)),
-            idle,
-            sessions: Mutex::new(HashMap::new()),
+            started: Instant::now(),
+            sessions: Mutex::new(PlaybackSessionManager::new(
+                u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+            )),
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub fn limit(&self) -> usize {
@@ -92,7 +92,7 @@ impl TranscodeGate {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+            .session_count()
     }
 
     /// Compose the health payload. `queued` comes from the job table, which only
@@ -112,14 +112,7 @@ impl TranscodeGate {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sessions
-            .entry(media_id)
-            .and_modify(|session| session.last_accessed = Instant::now())
-            .or_insert_with(|| Session {
-                kind: "playback".to_string(),
-                job_id: None,
-                last_accessed: Instant::now(),
-            });
+        sessions.touch(media_id, self.now_ms());
     }
 
     /// Remember the job a media item is waiting on, so the reaper can cancel it.
@@ -128,51 +121,33 @@ impl TranscodeGate {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = sessions.entry(media_id).or_insert_with(|| Session {
-            kind: kind.to_string(),
-            job_id: None,
-            last_accessed: Instant::now(),
-        });
-        session.kind = kind.to_string();
-        session.job_id = Some(job_id.to_string());
-        session.last_accessed = Instant::now();
+        sessions.attach_job(media_id, kind, job_id, self.now_ms());
     }
 
     /// Forget a session, for example when playback was closed cleanly.
     pub fn close(&self, media_id: i64) {
-        self.sessions
+        let mut sessions = self
+            .sessions
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&media_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.close(media_id);
     }
 
     /// Drop every session idle for longer than the timeout, cancelling the job it
     /// was waiting on. Artifacts of a cancelled job are removed by the job
     /// itself; finished cache files belong to `cache_gc`.
     pub fn reap_idle(&self, jobs: &JobQueue) -> ReapReport {
-        let expired: Vec<i64> = {
-            let sessions = self
+        let expired = {
+            let mut sessions = self
                 .sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let now = Instant::now();
-            sessions
-                .iter()
-                .filter(|(_, session)| now.duration_since(session.last_accessed) >= self.idle)
-                .map(|(media_id, _)| *media_id)
-                .collect()
+            sessions.expire_idle(self.now_ms())
         };
 
         let mut report = ReapReport::default();
-        for media_id in expired {
-            let session = self
-                .sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&media_id);
-            let Some(session) = session else {
-                continue;
-            };
+        for session in expired {
+            let media_id = session.media_id;
             report.sessions += 1;
             let Some(job_id) = session.job_id else {
                 continue;

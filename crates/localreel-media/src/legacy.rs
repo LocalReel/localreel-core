@@ -6,9 +6,12 @@ use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
 use localreel_kernel::storage::MediaUri;
 use localreel_kernel::time::now_secs;
-use rusqlite::{params, Connection, OptionalExtension};
+use localreel_media_library::library::{
+    upsert_legacy_media_in_transaction, upsert_legacy_source_in_transaction, LegacyMediaImport,
+};
+use localreel_user_state::UserStateStore;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
-use uuid::Uuid;
 
 /// Result of a legacy import (dry-run or real).
 #[derive(Debug, Clone, Serialize)]
@@ -32,6 +35,11 @@ pub struct ImportReport {
 /// The caller is responsible for copying the legacy file first and for keeping
 /// a backup; this function never modifies the source.
 pub fn import_legacy(db: &Database, legacy_path: &Path, dry_run: bool) -> Result<ImportReport> {
+    let _owner_lease = if dry_run {
+        None
+    } else {
+        Some(crate::backup::acquire_business_owner_lease(db)?)
+    };
     if !legacy_path.is_file() {
         return Err(KernelError::InvalidInput(format!(
             "legacy database does not exist: {}",
@@ -135,18 +143,7 @@ pub fn import_legacy(db: &Database, legacy_path: &Path, dry_run: bool) -> Result
         let mut source_ids: HashMap<i64, i64> = HashMap::new();
 
         for (legacy_id, uri, kind) in &source_rows {
-            transaction.execute(
-                "INSERT INTO sources (uri, kind, enabled, created_at, updated_at)
-                 VALUES (?1, ?2, 1, ?3, ?3)
-                 ON CONFLICT(uri) DO UPDATE SET
-                     kind = excluded.kind,
-                     updated_at = excluded.updated_at",
-                params![uri, kind, now],
-            )?;
-            let source_id: i64 =
-                transaction.query_row("SELECT id FROM sources WHERE uri = ?1", [uri], |row| {
-                    row.get(0)
-                })?;
+            let source_id = upsert_legacy_source_in_transaction(&transaction, uri, kind, now)?;
             source_ids.insert(*legacy_id, source_id);
         }
 
@@ -168,75 +165,27 @@ pub fn import_legacy(db: &Database, legacy_path: &Path, dry_run: bool) -> Result
             // Artifacts are not migrated in this step; a dangling legacy name is
             // worse than a null that the thumbnail job will regenerate.
             let thumbnail_path: Option<String> = None;
-
-            let existing: Option<(i64, String)> = transaction
-                .query_row("SELECT id, uid FROM media WHERE uri = ?1", [uri], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()?;
-
-            let media_id = if let Some((id, _uid)) = existing {
-                transaction.execute(
-                    "UPDATE media SET
-                         source_id = ?1, canonical_path = ?2, filename = ?3, title = ?4,
-                         duration = ?5, width = ?6, height = ?7, file_size = ?8,
-                         modified_at = ?9, video_codec = ?10, audio_codec = ?11,
-                         bitrate = ?12, thumbnail_path = ?13, missing_at = ?14,
-                         updated_at = ?15
-                     WHERE id = ?16",
-                    params![
-                        source_id,
-                        canonical_path,
-                        video.filename,
-                        title,
-                        video.duration,
-                        video.width,
-                        video.height,
-                        video.file_size,
-                        video.modified_at,
-                        video.codec,
-                        audio_codec,
-                        video.bitrate,
-                        thumbnail_path,
-                        missing_at,
-                        now,
-                        id
-                    ],
-                )?;
-                id
-            } else {
-                let uid = Uuid::new_v4().to_string();
-                transaction.execute(
-                    "INSERT INTO media (
-                         uid, source_id, uri, canonical_path, filename, title, duration,
-                         width, height, file_size, modified_at, video_codec, audio_codec,
-                         bitrate, thumbnail_path, missing_at, created_at, updated_at
-                     ) VALUES (
-                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                         ?14, ?15, ?16, ?17, ?17
-                     )",
-                    params![
-                        uid,
-                        source_id,
-                        uri,
-                        canonical_path,
-                        video.filename,
-                        title,
-                        video.duration,
-                        video.width,
-                        video.height,
-                        video.file_size,
-                        video.modified_at,
-                        video.codec,
-                        audio_codec,
-                        video.bitrate,
-                        thumbnail_path,
-                        missing_at,
-                        now
-                    ],
-                )?;
-                transaction.last_insert_rowid()
-            };
+            let media_id = upsert_legacy_media_in_transaction(
+                &transaction,
+                &LegacyMediaImport {
+                    uri,
+                    source_id,
+                    canonical_path,
+                    filename: &video.filename,
+                    title: title.as_deref(),
+                    duration: video.duration,
+                    width: video.width,
+                    height: video.height,
+                    file_size: video.file_size,
+                    modified_at: video.modified_at,
+                    video_codec: video.codec.as_deref(),
+                    audio_codec: audio_codec.as_deref(),
+                    bitrate: video.bitrate,
+                    thumbnail_path: thumbnail_path.as_deref(),
+                    missing_at,
+                },
+                now,
+            )?;
             media_ids.insert(video.id, media_id);
         }
 
@@ -248,23 +197,14 @@ pub fn import_legacy(db: &Database, legacy_path: &Path, dry_run: bool) -> Result
                 ));
                 continue;
             };
-            transaction.execute(
-                "INSERT INTO media_state (media_id, user_id, liked, favorite, position, duration, updated_at)
-                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(media_id, user_id) DO UPDATE SET
-                     liked = excluded.liked,
-                     favorite = excluded.favorite,
-                     position = excluded.position,
-                     duration = excluded.duration,
-                     updated_at = excluded.updated_at",
-                params![
-                    media_id,
-                    state.liked as i64,
-                    state.favorite as i64,
-                    state.position,
-                    state.duration,
-                    now
-                ],
+            UserStateStore::upsert_legacy_state_in_transaction(
+                &transaction,
+                media_id,
+                state.liked,
+                state.favorite,
+                state.position,
+                state.duration,
+                now,
             )?;
         }
 
@@ -450,6 +390,7 @@ fn count_if_exists(connection: &Connection, table: &str) -> Result<usize> {
 mod tests {
     use super::*;
     use localreel_kernel::migrations;
+    use rusqlite::params;
     use std::path::PathBuf;
 
     fn setup() -> (tempfile::TempDir, Database, PathBuf) {

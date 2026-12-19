@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use localreel_kernel::db::Database;
 use localreel_kernel::migrations;
-use localreel_kernel::storage::Storage;
+use localreel_kernel::storage::{MediaUri, Storage};
 use localreel_plugin::audit;
 use localreel_plugin::{
     inspect, PluginDescriptor, PluginFailure, PluginHost, PluginSpec, PluginState, ProviderSink,
@@ -29,22 +29,34 @@ const DEMO: &str = env!("CARGO_BIN_EXE_plugin-demo");
 struct TestSink {
     registered: Mutex<Vec<String>>,
     unregistered: AtomicUsize,
+    provider: Mutex<Option<Arc<dyn Storage>>>,
 }
 
 impl ProviderSink for TestSink {
-    fn register(&self, kind: &str, _provider: Arc<dyn Storage>) {
+    fn register(&self, kind: &str, provider: Arc<dyn Storage>) {
         self.registered
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(kind.to_string());
+        *self.provider.lock().unwrap_or_else(|p| p.into_inner()) = Some(provider);
     }
 
     fn unregister(&self, _kind: &str) {
         self.unregistered.fetch_add(1, Ordering::SeqCst);
+        *self.provider.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     fn roots(&self, _kind: &str) -> Vec<String> {
         Vec::new()
+    }
+}
+
+impl TestSink {
+    fn provider(&self) -> Option<Arc<dyn Storage>> {
+        self.provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -53,6 +65,10 @@ fn build_package(path: &Path) {
 }
 
 fn build_package_version(path: &Path, version: &str) {
+    write_package(path, version, &std::fs::read(DEMO).unwrap());
+}
+
+fn write_package(path: &Path, version: &str, binary: &[u8]) {
     let program = format!("bin/plugin-demo{}", std::env::consts::EXE_SUFFIX);
     let manifest = json!({
         "id": "demo",
@@ -74,7 +90,7 @@ fn build_package_version(path: &Path, version: &str) {
     writer
         .start_file(program, zip::write::SimpleFileOptions::default())
         .unwrap();
-    writer.write_all(&std::fs::read(DEMO).unwrap()).unwrap();
+    writer.write_all(binary).unwrap();
     writer.finish().unwrap();
 }
 
@@ -82,6 +98,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     host: Arc<PluginHost>,
     sink: Arc<TestSink>,
+    library: PathBuf,
 }
 
 fn fixture() -> Fixture {
@@ -89,7 +106,9 @@ fn fixture() -> Fixture {
     let package = dir.path().join("demo.lrplug");
     build_package(&package);
     // The demo provider canonicalises its root during startup.
-    std::fs::create_dir_all(dir.path().join("library")).unwrap();
+    let library = dir.path().join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(library.join("a.mp4"), b"abcdef").unwrap();
     let install_root = dir.path().join("installed");
     let db = Database::open(dir.path().join("plugins.db").to_str().unwrap(), 1).unwrap();
     migrations::apply(&db, "plugin", audit::migrations()).unwrap();
@@ -104,7 +123,7 @@ fn fixture() -> Fixture {
         vec![PluginSpec::new(
             package.clone(),
             manifest,
-            json!({ "root": dir.path().join("library") }),
+            json!({ "root": library.clone() }),
             true,
         )],
         sink.clone(),
@@ -126,6 +145,7 @@ fn fixture() -> Fixture {
         _dir: dir,
         host,
         sink,
+        library,
     }
 }
 
@@ -282,6 +302,104 @@ fn replacing_a_running_plugin_starts_the_new_version() {
         |descriptor| descriptor.version == "0.2.0" && descriptor.state.is_running(),
     );
     assert!(descriptor.generation >= 2, "{descriptor:?}");
+}
+
+#[test]
+fn a_held_provider_is_closed_by_replace_failed_upgrade_disable_and_shutdown() {
+    let fixture = fixture();
+    wait_for(
+        &fixture.host,
+        "demo",
+        "the 0.1.0 generation",
+        Duration::from_secs(10),
+        |descriptor| descriptor.version == "0.1.0" && descriptor.state.is_running(),
+    );
+    let file = MediaUri::Local(fixture.library.join("a.mp4"));
+    let old = fixture.sink.provider().expect("0.1.0 registers a provider");
+    assert!(old.stat(&file).is_ok());
+
+    // A successful replacement stops the previous generation even while a
+    // caller still holds its provider handle, so the old process cannot keep
+    // serving reads or remotely reachable data.
+    let package = fixture._dir.path().join("demo-0.2.0.lrplug");
+    build_package_version(&package, "0.2.0");
+    let manifest = inspect(&package).unwrap();
+    let spec = PluginSpec::new(
+        package,
+        manifest,
+        json!({ "root": fixture.library.clone() }),
+        true,
+    );
+    fixture.host.replace(spec).unwrap();
+    wait_for(
+        &fixture.host,
+        "demo",
+        "the 0.2.0 generation",
+        Duration::from_secs(10),
+        |descriptor| descriptor.version == "0.2.0" && descriptor.state.is_running(),
+    );
+    assert!(
+        !fixture
+            ._dir
+            .path()
+            .join("installed")
+            .join("demo")
+            .join("0.1.0")
+            .exists(),
+        "the retired generation must be cleaned before the new one is reported running"
+    );
+    let error = old
+        .stat(&file)
+        .expect_err("the retired provider handle must be closed");
+    assert!(
+        error.to_string().contains("stopping") || error.to_string().contains("unavailable"),
+        "{error}"
+    );
+    let current = fixture.sink.provider().expect("0.2.0 registers a provider");
+    assert!(current.stat(&file).is_ok());
+
+    // After a failed upgrade the last usable provider stays registered, and a
+    // later disable must stop it too even though the entry now names the
+    // broken package.
+    let broken = fixture._dir.path().join("demo-0.3.0.lrplug");
+    write_package(&broken, "0.3.0", b"not a runnable plugin");
+    let manifest = inspect(&broken).unwrap();
+    let spec = PluginSpec::new(
+        broken,
+        manifest,
+        json!({ "root": fixture.library.clone() }),
+        true,
+    );
+    fixture.host.replace(spec).unwrap();
+    wait_for(
+        &fixture.host,
+        "demo",
+        "the broken 0.3.0 generation",
+        Duration::from_secs(10),
+        |descriptor| descriptor.version == "0.3.0" && descriptor.state == PluginState::Failed,
+    );
+    assert!(
+        current.stat(&file).is_ok(),
+        "the last usable provider serves until the new generation runs"
+    );
+
+    fixture.host.set_enabled("demo", false).unwrap();
+    let disabled = wait_for(
+        &fixture.host,
+        "demo",
+        "the disabled entry",
+        Duration::from_secs(10),
+        |descriptor| descriptor.state == PluginState::Disabled,
+    );
+    assert!(!disabled.running);
+    assert!(fixture.sink.provider().is_none());
+    assert!(
+        current.stat(&file).is_err(),
+        "disabling must close the fallback generation's held provider"
+    );
+
+    fixture.host.shutdown();
+    assert!(current.stat(&file).is_err());
 }
 
 #[test]

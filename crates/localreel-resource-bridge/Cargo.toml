@@ -1,0 +1,15 @@
+[package]
+name = "localreel-resource-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Adapters from legacy LocalReel storage to the embeddable resource contract"
+publish = false
+
+[dependencies]
+localreel-kernel = { path = "../localreel-kernel" }
+localreel-runtime = { path = "../localreel-runtime" }
+
+[dev-dependencies]
+tempfile.workspace = true

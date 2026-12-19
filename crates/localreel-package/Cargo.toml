@@ -1,0 +1,20 @@
+[package]
+name = "localreel-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified LocalReel package format: schema, legacy adaptation, selection and side-effect-free preview"
+publish = false
+
+[dependencies]
+ed25519-dalek.workspace = true
+localreel-experience = { path = "../localreel-experience" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

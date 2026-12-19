@@ -24,11 +24,18 @@ use localreel_kernel::jobs::JobRecord;
 use localreel_kernel::storage::{MediaUri, Storage};
 use localreel_kernel::time::now_secs;
 use localreel_media::model::SeriesSummary;
-use localreel_media::playback::{direct_play_supported, is_hls, preferred_preset};
+use localreel_media::playback::{
+    decide_playback, decide_processing_trial, direct_play_supported, is_hls, preferred_preset,
+    AudioTrackFacts, ClientPlaybackCapabilities, DegradeAcceptance, HdrFormat, MediaFacts,
+    NetworkConditions, PlaybackAction, PlaybackDecision, PlaybackDecisionInput,
+    PlaybackEnvironment, PlaybackPreferences, PlaybackStatus, PlaybackTarget, ReasonCode,
+    SubtitleSource, SubtitleTrackFacts,
+};
 use localreel_media::{
     BackupImportReport, CacheGcReport, CacheStats, CurrentUser, DeleteSourceReport, FeedItem,
-    Media, MediaFilter, MediaState, RemapReport, ScanIssue, ScanRun, Source,
+    Media, MediaFilter, MediaState, RemapReport, ScanIssue, ScanRun, Source, Track,
 };
+use localreel_media_processing::ProcessingOperation;
 use localreel_plugin::capability::SecretUseScope;
 use localreel_plugin::{AuditEvent, BrokerRequest};
 
@@ -262,6 +269,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::authenticate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::capabilities::gate,
         ));
 
     let mut router = Router::new().merge(api);
@@ -1725,6 +1736,28 @@ async fn install_staged_package(
             "the running host has no plugin with that id",
         ));
     }
+    // Persist operator configuration alongside the signed package entry. The
+    // install response's runtime spec is not enough: a subsequent server start
+    // reads only localreel.toml and would otherwise start with an empty config.
+    if let Some(config) = request.config.as_ref() {
+        if let Err(error) =
+            localreel_kernel::config::set_plugin_config(config_path, package_text.as_ref(), config)
+        {
+            audit_package_failure(
+                &state,
+                &request.id,
+                "package.install",
+                &request.version,
+                "config_write_failed",
+                Some(current.user.id),
+            );
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_write_failed",
+                error.to_string(),
+            ));
+        }
+    }
     let manifest = localreel_plugin::package::inspect(&package).map_err(|error| {
         ApiError::new(StatusCode::CONFLICT, "invalid_package", error.to_string())
     })?;
@@ -1748,6 +1781,9 @@ async fn install_staged_package(
             spec.expected_signature = signature.map(str::to_string);
             spec.publisher_public_keys = publisher_keys;
             spec.enabled = true;
+            if let Some(config) = request.config.clone() {
+                spec.config = config;
+            }
             state.plugins.replace(spec).is_ok()
         }
         None => {
@@ -2237,6 +2273,7 @@ async fn plugin_enable(
     Query(query): Query<PluginControlQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let persisted = control_plugin(&state, &id, true, query.persist)?;
+    wait_for_plugin_control(&state, &id, true).await;
     Ok(Json(serde_json::json!({
         "ok": true,
         "id": id,
@@ -2252,6 +2289,7 @@ async fn plugin_disable(
     Query(query): Query<PluginControlQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let persisted = control_plugin(&state, &id, false, query.persist)?;
+    wait_for_plugin_control(&state, &id, false).await;
     Ok(Json(serde_json::json!({
         "ok": true,
         "id": id,
@@ -2281,6 +2319,30 @@ fn control_plugin(
         &package,
         enabled,
     )?))
+}
+
+/// The supervisor is asynchronous; wait a bounded time so enable/disable
+/// responses report the state the operator actually observes, not the previous
+/// generation. A failed start also settles immediately rather than waiting the
+/// whole budget.
+async fn wait_for_plugin_control(state: &AppState, id: &str, want_running: bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let settled = match state.plugins.descriptor(id) {
+            Some(descriptor) => {
+                if want_running {
+                    descriptor.running || descriptor.state.as_str() == "failed"
+                } else {
+                    !descriptor.running && descriptor.state.as_str() != "starting"
+                }
+            }
+            None => true,
+        };
+        if settled || std::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 }
 
 /// The tail of a plugin's stderr, for the admin diagnostics view.
@@ -2545,11 +2607,27 @@ struct BackupImportQuery {
     dry_run: Option<bool>,
 }
 
+/// While a business service plugin owns users/media_state, the host must not
+/// import or restore those rows through its local compatibility services.
+/// Export stays available (read-only); writes fail closed until the plugin is
+/// stopped or a plugin-owned import API exists.
+fn ensure_local_backup_owner() -> Result<(), ApiError> {
+    if crate::capabilities::is_remote_business_owner() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "business_plugin_remote_owner",
+            "backup import/restore writes business-owned tables; stop the business service plugin before importing",
+        ));
+    }
+    Ok(())
+}
+
 async fn upload_backup(
     State(state): State<Arc<AppState>>,
     Query(query): Query<BackupImportQuery>,
     body: Bytes,
 ) -> Result<Json<BackupImportReport>, ApiError> {
+    ensure_local_backup_owner()?;
     let backup = localreel_media::parse_backup(&body)?;
     Ok(Json(localreel_media::import_backup(
         &state.db,
@@ -2563,6 +2641,7 @@ async fn enqueue_restore(
     Extension(current): Extension<CurrentUser>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_local_backup_owner()?;
     let backup = localreel_media::parse_backup(&body)?;
     let payload = serde_json::json!({ "backup": backup }).to_string();
     let job_id =
@@ -2656,6 +2735,7 @@ async fn upload_restore_file(
     Extension(current): Extension<CurrentUser>,
     body: Body,
 ) -> Result<Response, ApiError> {
+    ensure_local_backup_owner()?;
     let upload_dir = state.config.data_dir.join("backup-uploads");
     tokio::fs::create_dir_all(&upload_dir)
         .await
@@ -2957,6 +3037,13 @@ async fn scan_source(
     if !source.enabled {
         return Err(ApiError::bad_request(format!("source {id} is disabled")));
     }
+    if !state.watchers.scanner_available() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "media_scanner_unavailable",
+            "the media scanner component is unavailable",
+        ));
+    }
     let payload = serde_json::json!({ "source_id": id }).to_string();
     let job_id = state
         .jobs
@@ -3020,7 +3107,17 @@ async fn feed(
 ) -> Result<Json<FeedPage>, ApiError> {
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
-    let (items, total) = state.media.feed(current.user.id, limit, offset)?;
+    let (items, total) = match state.media.feed(current.user.id, limit, offset) {
+        Ok(page) => page,
+        Err(error) if error.to_string().contains("playback_strategy_unavailable") => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "playback_strategy_unavailable",
+                error.to_string(),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok(Json(FeedPage { items, total }))
 }
 
@@ -3246,8 +3343,12 @@ async fn preview_vtt(
     let variant = state
         .media
         .find_variant(id, "sprite", "default")?
-        .ok_or_else(missing)?;
+        .ok_or_else(|| {
+            schedule_preview_rebuild(&state, &media, duration);
+            missing()
+        })?;
     if !state.config.media.preview_dir.join(&variant.path).is_file() {
+        schedule_preview_rebuild(&state, &media, duration);
         return Err(missing());
     }
 
@@ -3263,6 +3364,81 @@ async fn preview_vtt(
         body,
     )
         .into_response())
+}
+
+/// Lazily schedule one controlled preview rebuild after an upgrade when the
+/// old sprite has no provenance for the current fingerprint. The route keeps
+/// its historical 404 response; a later request serves the rebuilt sprite.
+///
+/// Both the probe handler's `sprite:<fingerprint>` key and this route's
+/// `sprite-lazy:<fingerprint>` key are checked for queued/running work, so they
+/// cannot create two concurrent jobs. Once a lazy job has finished for the
+/// fingerprint it is never automatically retried: no unbounded retry and no
+/// batch probe of every long video in an old library. Old 18b completed probe
+/// jobs use only the legacy key, so they do not block the first lazy attempt.
+/// Missing/disabled providers never enqueue.
+fn schedule_preview_rebuild(state: &Arc<AppState>, media: &Media, duration: f64) {
+    if !state.config.media.preview_sprites || duration < state.config.media.preview_min_secs as f64
+    {
+        return;
+    }
+    if state
+        .processing
+        .require(ProcessingOperation::Preview)
+        .is_err()
+    {
+        return;
+    }
+    let fingerprint = format!("{}:{}:{}", media.id, media.file_size, media.modified_at);
+    let probe_key = format!("sprite:{fingerprint}");
+    let lazy_key = format!("sprite-lazy:{fingerprint}");
+    // A probe handler may have queued the same fingerprint under the probe key.
+    // Never duplicate a currently queued/running preview job.
+    match state.jobs.list_recent(200) {
+        Ok(jobs)
+            if jobs.iter().any(|job| {
+                job.kind == "preview_sprite"
+                    && (job.dedupe_key.as_deref() == Some(probe_key.as_str())
+                        || job.dedupe_key.as_deref() == Some(lazy_key.as_str()))
+                    && (job.status == "queued" || job.status == "running")
+            }) =>
+        {
+            return;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                media_id = media.id,
+                "failed to inspect preview rebuild dedupe state: {error}"
+            );
+            return;
+        }
+    }
+    // A finished lazy job for this fingerprint is not retried automatically
+    // (one controlled attempt per fingerprint). Old 18b probe jobs use the
+    // legacy `sprite:` key and therefore cannot block the first lazy rebuild.
+    match state.jobs.latest_for_dedupe("preview_sprite", &lazy_key) {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                media_id = media.id,
+                "failed to inspect lazy preview rebuild state: {error}"
+            );
+            return;
+        }
+    }
+    let payload = serde_json::json!({ "media_id": media.id }).to_string();
+    if let Err(error) =
+        state
+            .jobs
+            .enqueue_with_priority("preview_sprite", &payload, Some(&lazy_key), 2, 5)
+    {
+        tracing::warn!(
+            media_id = media.id,
+            "failed to schedule a lazy preview rebuild: {error}"
+        );
+    }
 }
 
 async fn get_state(
@@ -3432,11 +3608,692 @@ fn playback_job_key(kind: &str, media: &Media, variant: &str) -> String {
     )
 }
 
+// --- T05/05a playback negotiation -----------------------------------------
+//
+// A non-empty JSON body opts a playback request into negotiation: T04's pure
+// decision layer decides what this client can play given its declared
+// capabilities and the server's confirmed processing backends (T08). A request
+// with no body keeps the untouched legacy path; `PlaybackResponse` is left
+// exactly as it was, so old clients receive byte-identical JSON without
+// `decision`.
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybackNegotiationRequest {
+    /// Protocol version. Required and must be exactly 1.
+    version: Option<u32>,
+    /// Required: what the client can really play (T04 serde shape).
+    capabilities: Option<ClientPlaybackCapabilities>,
+    /// Optional subset of T04 `PlaybackPreferences`; fields omitted here keep
+    /// `PlaybackPreferences::default()` values.
+    preferences: Option<NegotiationPreferences>,
+    /// Optional measured network conditions.
+    network: Option<NegotiationNetwork>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NegotiationPreferences {
+    allow_try_original_on_unknown: Option<bool>,
+    allow_direct: Option<bool>,
+    allow_remux: Option<bool>,
+    allow_audio_transcode: Option<bool>,
+    allow_video_transcode: Option<bool>,
+    allow_burn_in: Option<bool>,
+    degrade_acceptance: Option<DegradeAcceptance>,
+    save_data: Option<bool>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    max_video_bitrate_bps: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NegotiationNetwork {
+    bandwidth_bps: Option<u64>,
+}
+
+struct NegotiationRequest {
+    capabilities: ClientPlaybackCapabilities,
+    preferences: NegotiationPreferences,
+    network: NetworkConditions,
+}
+
+/// Response for a negotiated request: the old fields plus the T04 decision.
+///
+/// Deliberately separate from `PlaybackResponse`: the legacy no-body path
+/// serializes the untouched struct and can never accidentally grow a
+/// `decision` field.
+#[derive(Debug, Serialize)]
+struct NegotiatedPlaybackResponse {
+    mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    decision: PlaybackDecision,
+}
+
+impl NegotiatedPlaybackResponse {
+    fn direct(url: String, decision: PlaybackDecision) -> Self {
+        Self {
+            mode: "direct",
+            code: None,
+            url: Some(url),
+            job_id: None,
+            message: None,
+            decision,
+        }
+    }
+
+    fn ready(url: String, decision: PlaybackDecision) -> Self {
+        Self {
+            mode: "ready",
+            code: None,
+            url: Some(url),
+            job_id: None,
+            message: None,
+            decision,
+        }
+    }
+
+    fn preparing(job_id: String, message: &'static str, decision: PlaybackDecision) -> Self {
+        Self {
+            mode: "preparing",
+            code: None,
+            url: None,
+            job_id: Some(job_id),
+            message: Some(message.to_string()),
+            decision,
+        }
+    }
+
+    fn failed(code: &'static str, message: impl Into<String>, decision: PlaybackDecision) -> Self {
+        Self {
+            mode: "failed",
+            code: Some(code),
+            url: None,
+            job_id: None,
+            message: Some(message.into()),
+            decision,
+        }
+    }
+}
+
+/// Parse the optional negotiation body.
+///
+/// * no body / whitespace only / an empty JSON object `{}` → `None` (legacy
+///   client, old path). The pre-T05 tests (and any old caller that sent a
+///   placeholder `{}` body) relied on the old route ignoring the body, so `{}`
+///   must keep taking the legacy path;
+/// * malformed JSON → 400;
+/// * any other object is a negotiation request: a missing/wrong `version` or
+///   missing `capabilities` → 400;
+/// * unknown fields in the request object, `preferences` or `network` → 400
+///   (fixed contract; `capabilities` follows T04's serde, which ignores
+///   unknown fields for forward compatibility).
+fn parse_negotiation_body(body: &[u8]) -> Result<Option<NegotiationRequest>, ApiError> {
+    if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|error| {
+        ApiError::bad_request(format!("invalid playback negotiation body: {error}"))
+    })?;
+    // An empty object is not a negotiation request: old callers/tests used it
+    // as a placeholder body and the old route ignored it. Legacy wins for `{}`.
+    if value.as_object().is_some_and(|object| object.is_empty()) {
+        return Ok(None);
+    }
+    let request: PlaybackNegotiationRequest = serde_json::from_value(value).map_err(|error| {
+        ApiError::bad_request(format!("invalid playback negotiation body: {error}"))
+    })?;
+    if request.version != Some(1) {
+        return Err(ApiError::bad_request(
+            "playback negotiation version must be 1",
+        ));
+    }
+    let capabilities = request
+        .capabilities
+        .ok_or_else(|| ApiError::bad_request("playback negotiation requires capabilities"))?;
+    let network = request
+        .network
+        .map(|network| NetworkConditions {
+            bandwidth_bps: network.bandwidth_bps,
+        })
+        .unwrap_or_default();
+    Ok(Some(NegotiationRequest {
+        capabilities,
+        preferences: request.preferences.unwrap_or_default(),
+        network,
+    }))
+}
+
+/// Merge the request's preference subset over T04 defaults.
+///
+/// `requested_audio_track` comes from the legacy `audio` query so both paths
+/// interpret track selection the same way.
+fn build_negotiation_preferences(
+    overrides: NegotiationPreferences,
+    requested_audio_track: Option<usize>,
+) -> PlaybackPreferences {
+    let mut preferences = PlaybackPreferences::default();
+    if let Some(value) = overrides.allow_try_original_on_unknown {
+        preferences.allow_try_original_on_unknown = value;
+    }
+    if let Some(value) = overrides.allow_direct {
+        preferences.allow_direct = value;
+    }
+    if let Some(value) = overrides.allow_remux {
+        preferences.allow_remux = value;
+    }
+    if let Some(value) = overrides.allow_audio_transcode {
+        preferences.allow_audio_transcode = value;
+    }
+    if let Some(value) = overrides.allow_video_transcode {
+        preferences.allow_video_transcode = value;
+    }
+    if let Some(value) = overrides.allow_burn_in {
+        preferences.allow_burn_in = value;
+    }
+    if let Some(value) = overrides.degrade_acceptance {
+        preferences.degrade_acceptance = value;
+    }
+    if let Some(value) = overrides.save_data {
+        preferences.save_data = value;
+    }
+    if let Some(value) = overrides.max_width {
+        preferences.max_width = Some(value);
+    }
+    if let Some(value) = overrides.max_height {
+        preferences.max_height = Some(value);
+    }
+    if let Some(value) = overrides.max_video_bitrate_bps {
+        preferences.max_video_bitrate_bps = Some(value);
+    }
+    preferences.requested_audio_track = requested_audio_track;
+    preferences
+}
+
+/// Container hint from the media URI (matching the legacy helper), falling
+/// back to the filename when the URI carries no extension.
+fn negotiation_container_hint(media: &Media) -> Option<String> {
+    fn extension_of(raw: &str) -> Option<String> {
+        let without_query = raw.split('?').next().unwrap_or(raw);
+        let base = without_query
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(without_query);
+        let (_, extension) = base.rsplit_once('.')?;
+        let extension = extension.trim().to_ascii_lowercase();
+        (!extension.is_empty()).then_some(extension)
+    }
+    extension_of(&media.uri).or_else(|| extension_of(&media.filename))
+}
+
+/// Build T04 media facts explicitly from the legacy `Media` row and its track
+/// rows. Never calls `media_facts_from_media` (that helper is bypass-only).
+///
+/// Legacy-schema policy (T05 contract, lead ruling 2026-12-18): the `media`
+/// table has no HDR or bit-depth columns, so a legacy row is described with
+/// the same implicit assumptions the old path made — SDR and 8-bit — rather
+/// than being fed as "unknown HDR", which T04 would conservatively tone-map or
+/// send to authorization for every file. This is documented as a known
+/// compatibility assumption and listed as an interface difference; real HDR
+/// and bit-depth need future DB/probe fields.
+fn negotiation_media_facts(state: &AppState, media: &Media) -> Result<MediaFacts, ApiError> {
+    let tracks = state.media.list_tracks(media.id)?;
+    let audio_tracks: Vec<AudioTrackFacts> = tracks
+        .iter()
+        .filter(|track| track.kind == "audio")
+        .filter_map(|track| {
+            let stream_index = usize::try_from(track.stream_index?).ok()?;
+            Some(AudioTrackFacts {
+                stream_index,
+                codec: track.format.clone(),
+                channels: track.channels.and_then(|value| u16::try_from(value).ok()),
+                is_default: track.is_default,
+                is_forced: track.is_forced,
+                language: track.language.clone(),
+                title: track.title.clone(),
+            })
+        })
+        .collect();
+    let subtitle_tracks: Vec<SubtitleTrackFacts> = tracks
+        .iter()
+        .filter(|track| track.kind == "subtitle")
+        .enumerate()
+        .map(|(ordinal, track)| SubtitleTrackFacts {
+            stream_index: track
+                .stream_index
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(ordinal),
+            format: track.format.clone(),
+            source: if track.source == "sidecar" {
+                SubtitleSource::Sidecar
+            } else {
+                SubtitleSource::Embedded
+            },
+            is_default: track.is_default,
+            is_forced: track.is_forced,
+            is_required: track.is_forced,
+            is_preferred: false,
+            language: track.language.clone(),
+        })
+        .collect();
+    Ok(MediaFacts {
+        container: negotiation_container_hint(media),
+        filename: Some(media.filename.clone()),
+        is_hls: is_hls(media),
+        video_codec: media.video_codec.clone(),
+        audio_codec: media.audio_codec.clone(),
+        width: media
+            .width
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0),
+        height: media
+            .height
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0),
+        bit_depth: Some(8),
+        hdr: HdrFormat::Sdr,
+        pixel_format: None,
+        profile: None,
+        video_bitrate_bps: None,
+        total_bitrate_bps: media
+            .bitrate
+            .and_then(|value| u64::try_from(value).ok())
+            .filter(|value| *value > 0),
+        duration_secs: media.duration,
+        file_size_bytes: u64::try_from(media.file_size).ok(),
+        audio_tracks,
+        subtitle_tracks,
+    })
+}
+
+// --- negotiated playback --------------------------------------------------
+
+/// Count the queued/running transcode work for one media item.
+///
+/// `PlaybackEnvironment.active_jobs_for_media` is informational in this
+/// implementation: the legacy route has no per-media concurrency cap (the
+/// process-wide budget is enforced by `TranscodeGate` at execution time), so
+/// `max_concurrent_jobs` stays `None`; the count is still filled accurately
+/// from the persisted queue.
+fn active_jobs_for_media(state: &AppState, media_id: i64) -> Result<u32, ApiError> {
+    const RECENT_JOBS: i64 = 500;
+    let jobs = state.jobs.list_recent(RECENT_JOBS)?;
+    let count = jobs
+        .iter()
+        .filter(|job| {
+            matches!(job.kind.as_str(), "transcode" | "hls_package")
+                && matches!(job.status.as_str(), "queued" | "running")
+                && serde_json::from_str::<serde_json::Value>(&job.payload)
+                    .ok()
+                    .and_then(|payload| payload.get("media_id").and_then(serde_json::Value::as_i64))
+                    == Some(media_id)
+        })
+        .count();
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+fn negotiation_direct_url(media: &Media) -> String {
+    if is_hls(media) {
+        media.uri.clone()
+    } else {
+        format!("/api/v1/media/{}/stream", media.id)
+    }
+}
+
+/// Turn an executable processing decision into the blocked outcome used when
+/// the plan cannot be dispatched; `requires_new_job` must be false because no
+/// work is started.
+fn blocked_decision(mut decision: PlaybackDecision) -> PlaybackDecision {
+    decision.status = PlaybackStatus::Blocked;
+    decision.requires_authorization = false;
+    decision.requires_new_job = false;
+    decision
+}
+
+/// Map a T08 `TargetRejection.code` onto a stable T04 reason code so a blocked
+/// decision explains itself in `decision.reasons` as well as in the message.
+///
+/// T04 has no reason code for "the adapter cannot execute this target", so the
+/// closest existing code is used; rejections that have no honest T04
+/// equivalent (for example a missing tone-map filter) stay explained by the
+/// response message and the warning log only.
+fn target_rejection_reason(code: &str) -> Option<ReasonCode> {
+    match code {
+        "target-container-unsupported" => Some(ReasonCode::NoSupportedTargetContainer),
+        "unsupported-video-target" | "video-encoder-missing" => {
+            Some(ReasonCode::VideoEncoderMissing)
+        }
+        "video-encoder-unknown" => Some(ReasonCode::VideoEncoderUnknown),
+        "unsupported-audio-target" | "audio-encoder-missing" => {
+            Some(ReasonCode::AudioEncoderMissing)
+        }
+        "audio-encoder-unknown" => Some(ReasonCode::AudioEncoderUnknown),
+        "backend-missing" => Some(ReasonCode::RemuxBackendMissing),
+        "backend-unknown" => Some(ReasonCode::RemuxBackendUnknown),
+        _ => None,
+    }
+}
+
+/// Blocked outcome for a plan whose target T08 refused before queueing.
+fn rejected_target_decision(decision: PlaybackDecision, rejection_code: &str) -> PlaybackDecision {
+    let mut decision = blocked_decision(decision);
+    if let Some(reason) = target_rejection_reason(rejection_code) {
+        decision.reasons.push(reason);
+        decision.reasons.sort_by_key(|reason| reason.as_str());
+        decision.reasons.dedup();
+    }
+    decision
+}
+
+fn negotiation_failure_response(decision: PlaybackDecision) -> Response {
+    match decision.status {
+        PlaybackStatus::NeedsAuthorization => (
+            StatusCode::OK,
+            Json(NegotiatedPlaybackResponse::failed(
+                "authorization_required",
+                "authorization required before trying the original file",
+                decision,
+            )),
+        )
+            .into_response(),
+        PlaybackStatus::NeedsProbe => (
+            StatusCode::OK,
+            Json(NegotiatedPlaybackResponse::failed(
+                "probe_required",
+                "media probe is required before this file can be prepared",
+                decision,
+            )),
+        )
+            .into_response(),
+        PlaybackStatus::Blocked => (
+            StatusCode::OK,
+            Json(NegotiatedPlaybackResponse::failed(
+                "playback_blocked",
+                "no allowed playback plan is available for this client",
+                decision,
+            )),
+        )
+            .into_response(),
+        PlaybackStatus::Executable => negotiation_blocked_response(
+            decision,
+            "the playback decision could not be dispatched".to_string(),
+        ),
+    }
+}
+
+fn negotiation_blocked_response(decision: PlaybackDecision, message: String) -> Response {
+    (
+        StatusCode::OK,
+        Json(NegotiatedPlaybackResponse::failed(
+            "playback_blocked",
+            message,
+            blocked_decision(decision),
+        )),
+    )
+        .into_response()
+}
+
+/// Build the T05/T08 shared transcode job payload.
+///
+/// `preset` is included only when the decision maps onto an existing legacy
+/// preset; the negotiated path is identified by `target`, and T08 ignores
+/// `preset` whenever `target` is present.
+fn negotiation_job_payload(
+    media: &Media,
+    decision: &PlaybackDecision,
+    target: &PlaybackTarget,
+) -> Result<String, ApiError> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("media_id".to_string(), serde_json::json!(media.id));
+    if let Some(preset) = decision.legacy_preset {
+        payload.insert(
+            "preset".to_string(),
+            serde_json::json!(preset.as_preset_name()),
+        );
+    }
+    payload.insert(
+        "audio_stream".to_string(),
+        serde_json::json!(target.audio_stream),
+    );
+    let target = serde_json::to_value(target).map_err(|error| {
+        ApiError::internal(format!("cannot serialize playback target: {error}"))
+    })?;
+    payload.insert("target".to_string(), target);
+    Ok(serde_json::Value::Object(payload).to_string())
+}
+
+async fn prepare_negotiated_playback(
+    state: Arc<AppState>,
+    media: Media,
+    retry: bool,
+    audio_track: Option<Track>,
+    request: NegotiationRequest,
+    processing_trial: bool,
+) -> Result<Response, ApiError> {
+    let requested_audio_track = match &audio_track {
+        Some(track) => Some(
+            track
+                .stream_index
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request("the selected audio track has no stream index")
+                })?,
+        ),
+        None => None,
+    };
+    let mut input = PlaybackDecisionInput {
+        media: negotiation_media_facts(&state, &media)?,
+        client: request.capabilities,
+        backends: state.processing.processing_backends(&state.media_backends),
+        network: request.network,
+        preferences: build_negotiation_preferences(request.preferences, requested_audio_track),
+        environment: PlaybackEnvironment {
+            processing_allowed: true,
+            // The legacy route admits queued targets while the process-wide
+            // budget is busy; `TranscodeGate` (state.transcodes) limits running
+            // encodes. T04's cap is per media, so the process budget is not
+            // mapped here (documented in evidence).
+            max_concurrent_jobs: None,
+            active_jobs_for_media: active_jobs_for_media(&state, media.id)?,
+            prepared_variant: false,
+            pending_job_for_target: false,
+        },
+    };
+
+    // Pass 1: what would this client need? Non-executable outcomes are final;
+    // Direct needs no cache or queue inspection.
+    let decide = if processing_trial {
+        decide_processing_trial
+    } else {
+        decide_playback
+    };
+    let first = decide(&input);
+    match first.status {
+        PlaybackStatus::Executable if first.action == PlaybackAction::Direct => {
+            return Ok(Json(NegotiatedPlaybackResponse::direct(
+                negotiation_direct_url(&media),
+                first,
+            ))
+            .into_response());
+        }
+        PlaybackStatus::Executable => {}
+        _ => return Ok(negotiation_failure_response(first)),
+    }
+    let Some(planned_target) = first.target.clone() else {
+        tracing::warn!(
+            media_id = media.id,
+            "executable processing decision carried no target"
+        );
+        return Ok(negotiation_blocked_response(
+            first,
+            "the playback decision carried no processing target".to_string(),
+        ));
+    };
+
+    // Real cache/queue facts for exactly this target. The variant key is
+    // media-independent (`negotiated_variant_key`); the job dedupe key keeps
+    // the media source fingerprint, like the legacy transcode path.
+    let audio_stream = planned_target.audio_stream;
+    let variant_key = localreel_media::negotiated_variant_key(&planned_target, audio_stream);
+    let prepared = match state
+        .media
+        .find_variant(media.id, "transcode", &variant_key)?
+    {
+        Some(variant)
+            if state
+                .config
+                .media
+                .transcode_dir
+                .join(&variant.path)
+                .is_file() =>
+        {
+            Some(variant)
+        }
+        _ => None,
+    };
+    let dedupe_key = playback_job_key("transcode", &media, &variant_key);
+    let pending = state
+        .jobs
+        .latest_for_dedupe("transcode", &dedupe_key)?
+        .filter(|job| matches!(job.status.as_str(), "queued" | "running"));
+    input.environment.prepared_variant = prepared.is_some();
+    input.environment.pending_job_for_target = pending.is_some();
+
+    // Pass 2: the same decision with the real environment, so
+    // `requires_new_job` and the reuse reasons match what this request does.
+    let decision = decide(&input);
+    match decision.status {
+        PlaybackStatus::Executable if decision.action == PlaybackAction::Direct => {
+            return Ok(Json(NegotiatedPlaybackResponse::direct(
+                negotiation_direct_url(&media),
+                decision,
+            ))
+            .into_response());
+        }
+        PlaybackStatus::Executable => {}
+        _ => return Ok(negotiation_failure_response(decision)),
+    }
+    let Some(target) = decision.target.clone() else {
+        tracing::warn!(
+            media_id = media.id,
+            "executable processing decision carried no target"
+        );
+        return Ok(negotiation_blocked_response(
+            decision,
+            "the playback decision carried no processing target".to_string(),
+        ));
+    };
+    debug_assert_eq!(
+        target, planned_target,
+        "the decision target must not depend on the environment flags"
+    );
+    // T08: validate the target against the confirmed backend matrix before any
+    // queueing. A target the adapter cannot execute must not become a job that
+    // fails later; report it as blocked instead.
+    let selected_backends = state.processing.backends_view(&state.media_backends);
+    if let Err(rejection) = selected_backends.check_target(&target) {
+        tracing::warn!(
+            media_id = media.id,
+            code = rejection.code,
+            "negotiated playback target rejected: {}",
+            rejection.message
+        );
+        return Ok((
+            StatusCode::OK,
+            Json(NegotiatedPlaybackResponse::failed(
+                "playback_blocked",
+                format!(
+                    "the processing backend cannot execute this plan: {}",
+                    rejection.message
+                ),
+                rejected_target_decision(decision, rejection.code),
+            )),
+        )
+            .into_response());
+    }
+
+    // Reuse ready work or an in-flight job without dispatching anything new.
+    if !decision.requires_new_job {
+        if let Some(variant) = prepared {
+            if let Err(error) = state.media.touch_variant(media.id, &variant_key) {
+                tracing::warn!(
+                    media_id = media.id,
+                    "failed to touch transcode variant: {error}"
+                );
+            }
+            return Ok(Json(NegotiatedPlaybackResponse::ready(
+                format!("/transcodes/{}", variant.path),
+                decision,
+            ))
+            .into_response());
+        }
+        if let Some(job) = pending {
+            state.transcodes.attach_job(media.id, "transcode", &job.id);
+            return Ok(Json(NegotiatedPlaybackResponse::preparing(
+                job.id,
+                "transcode started",
+                decision,
+            ))
+            .into_response());
+        }
+    }
+
+    // A remembered failure is reported instead of queueing the same work on
+    // every poll; `?retry=true` is the caller saying "run it anyway" (same as
+    // the legacy path).
+    if !retry {
+        if let Some(reason) = failed_attempt(&state, "transcode", &dedupe_key, &media)? {
+            return Ok(Json(NegotiatedPlaybackResponse::failed(
+                "prepare_failed",
+                reason,
+                blocked_decision(decision),
+            ))
+            .into_response());
+        }
+    }
+    // Starting an encode on a machine that is out of memory only makes it
+    // slower: keep the legacy 503 busy answer.
+    if localreel_media::memory_pressure() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "not enough free memory to start a transcode right now",
+        ));
+    }
+    let payload = negotiation_job_payload(&media, &decision, &target)?;
+    let job_id = state
+        .jobs
+        .enqueue("transcode", &payload, Some(&dedupe_key), 2)?;
+    state.transcodes.attach_job(media.id, "transcode", &job_id);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(NegotiatedPlaybackResponse::preparing(
+            job_id,
+            "transcode started",
+            decision,
+        )),
+    )
+        .into_response())
+}
+
 async fn prepare_playback(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Query(query): Query<PlaybackQuery>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
+    // A negotiation request is opt-in: only a non-empty JSON body turns it on.
+    // Old clients (Web/Android) send no body and stay on the legacy path.
+    let negotiation = parse_negotiation_body(&body)?;
     let media = state
         .media
         .get_media(id)?
@@ -3483,6 +4340,20 @@ async fn prepare_playback(
         .as_ref()
         .and_then(|track| track.stream_index)
         .and_then(|index| usize::try_from(index).ok());
+
+    if let Some(request) = negotiation {
+        return prepare_negotiated_playback(
+            state,
+            media,
+            query.retry == Some(true),
+            audio_track,
+            request,
+            headers
+                .get("x-localreel-processing-trial")
+                .is_some_and(|v| v == "1"),
+        )
+        .await;
+    }
 
     if is_hls(&media) && !switching_audio {
         return Ok(Json(PlaybackResponse {
@@ -3560,6 +4431,29 @@ async fn prepare_playback(
             "not enough free memory to start a transcode right now",
         ));
     }
+    // Legacy no-body clients do not go through negotiate/authorize. They still
+    // must not dispatch a new transcode when the selected processing provider
+    // cannot perform the preset: refuse with the provider's machine-readable
+    // reason instead of creating a doomed job that can never become ready.
+    let operation = localreel_media::playback::preset_by_name(preset_name)
+        .map(
+            |preset| match (preset.video_codec.as_str(), preset.audio_codec.as_str()) {
+                ("copy", "copy") => ProcessingOperation::Remux,
+                ("copy", _) => ProcessingOperation::AudioTranscode,
+                _ => ProcessingOperation::VideoTranscode,
+            },
+        )
+        .unwrap_or(ProcessingOperation::VideoTranscode);
+    if let Err(error) = state.processing.legacy_dispatch_allowed(operation) {
+        return Ok(Json(PlaybackResponse {
+            mode: "failed",
+            code: Some(error.code),
+            url: None,
+            job_id: None,
+            message: Some(error.message),
+        })
+        .into_response());
+    }
     let job_id = state
         .jobs
         .enqueue("transcode", &payload, Some(&transcode_key), 2)?;
@@ -3617,6 +4511,22 @@ fn prepare_hls_playback(
             "busy",
             "not enough free memory to package this stream right now",
         ));
+    }
+    // `?format=hls` is the legacy path (negotiation bodies are handled after
+    // this branch); do not dispatch a package job when the selected provider
+    // cannot package HLS.
+    if let Err(error) = state
+        .processing
+        .legacy_dispatch_allowed(ProcessingOperation::HlsPackage)
+    {
+        return Ok(Json(PlaybackResponse {
+            mode: "failed",
+            code: Some(error.code),
+            url: None,
+            job_id: None,
+            message: Some(error.message),
+        })
+        .into_response());
     }
     let job_id = state
         .jobs
@@ -4442,6 +5352,10 @@ mod tests {
             metadata_provider: None,
             ffmpeg_capability: localreel_kernel::media_ops::FfmpegCapability::Missing,
             hwaccel: localreel_kernel::media_ops::HwAccel::None,
+            media_backends: localreel_media::backends::MediaBackends::from_ffmpeg_capability(
+                localreel_kernel::media_ops::FfmpegCapability::Missing,
+            ),
+            processing: None,
         })
     }
 
@@ -4985,6 +5899,212 @@ mod tests {
         assert!(text.contains("/previews/previewme.jpg#xywh=0,0,160,90"));
         // Ten minutes at six seconds per tile: one hundred cues.
         assert_eq!(text.matches("-->").count(), 100);
+    }
+
+    #[derive(Debug)]
+    struct PreviewOnlyProvider;
+
+    impl localreel_media_processing::MediaProcessingProvider for PreviewOnlyProvider {
+        fn provider(&self) -> &'static str {
+            "media.processing.test-preview"
+        }
+
+        fn capabilities(&self) -> localreel_media_processing::ProcessingCapabilities {
+            localreel_media_processing::ProcessingCapabilities {
+                preview: localreel_media_processing::OperationState::Available,
+                ..localreel_media_processing::ProcessingCapabilities::all_missing()
+            }
+        }
+    }
+
+    impl localreel_media::MediaExecutionProvider for PreviewOnlyProvider {}
+
+    fn preview_upgrade_fixture(
+        dir: &std::path::Path,
+        with_provider: bool,
+    ) -> (Arc<AppState>, String, i64, std::path::PathBuf) {
+        let (state, session, _) = signed_in(dir);
+        localreel_kernel::migrations::apply(
+            &state.db,
+            "media.processing",
+            localreel_media_processing::migration_list(),
+        )
+        .unwrap();
+        if with_provider {
+            state
+                .processing
+                .replace(Some(Arc::new(PreviewOnlyProvider)));
+        }
+        let library = dir.join("library");
+        std::fs::create_dir_all(&library).unwrap();
+        let source = state.media.add_source(library.to_str().unwrap()).unwrap();
+        let now = localreel_kernel::time::now_secs();
+        let media_id = state
+            .db
+            .with_write(|connection| {
+                connection.execute(
+                    "INSERT INTO media (uid, source_id, uri, canonical_path, filename,
+                         duration, width, height, file_size, modified_at, created_at, updated_at)
+                     VALUES ('upgrade-preview', ?1, ?2, ?3, 'long.mp4', 600.0, 1920, 1080, 10, 20, ?4, ?4)",
+                    (
+                        source.id,
+                        localreel_kernel::storage::MediaUri::Local(library.join("long.mp4")).to_uri(),
+                        library.join("long.mp4").to_string_lossy().to_string(),
+                        now,
+                    ),
+                )?;
+                Ok(connection.last_insert_rowid())
+            })
+            .unwrap();
+        state
+            .db
+            .with_write(|connection| {
+                connection.execute(
+                    "INSERT INTO media_variants (media_id, kind, preset, path, size, created_at, last_used_at)
+                     VALUES (?1, 'sprite', 'default', 'old.jpg', 4, 1, 1)",
+                    [media_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        std::fs::create_dir_all(&state.config.media.preview_dir).unwrap();
+        std::fs::write(state.config.media.preview_dir.join("old.jpg"), b"old").unwrap();
+        (state, session, media_id, library)
+    }
+
+    #[tokio::test]
+    async fn upgraded_old_sprite_is_rebuilt_lazily_once_with_current_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, media_id, _library) = preview_upgrade_fixture(dir.path(), true);
+        let app = router(state.clone());
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(request_as(
+                    &format!("/api/v1/media/{media_id}/preview.vtt"),
+                    &session,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let jobs = state.jobs.list_recent(20).unwrap();
+        let rebuilds: Vec<_> = jobs
+            .iter()
+            .filter(|job| job.kind == "preview_sprite")
+            .collect();
+        assert_eq!(rebuilds.len(), 1, "one controlled rebuild per fingerprint");
+        assert_eq!(
+            rebuilds[0].dedupe_key.as_deref(),
+            Some("sprite-lazy:1:10:20"),
+            "one lazy rebuild attempt per fingerprint"
+        );
+        assert_eq!(rebuilds[0].status, "queued");
+        assert_eq!(
+            state
+                .media
+                .find_variant(media_id, "sprite", "default")
+                .unwrap(),
+            None
+        );
+
+        // Only a fresh, fingerprinted record may make the preview readable.
+        std::fs::write(state.config.media.preview_dir.join("new.jpg"), b"new").unwrap();
+        state
+            .media
+            .record_variant(media_id, "sprite", "default", "new.jpg", 4)
+            .unwrap();
+        let response = app
+            .oneshot(request_as(
+                &format!("/api/v1/media/{media_id}/preview.vtt"),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8(body.to_vec())
+            .unwrap()
+            .contains("/previews/new.jpg"));
+    }
+
+    #[tokio::test]
+    async fn preview_miss_without_provider_does_not_enqueue_and_stream_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, media_id, library) = preview_upgrade_fixture(dir.path(), false);
+        let original = b"original-media-bytes";
+        std::fs::write(library.join("long.mp4"), original).unwrap();
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(request_as(
+                &format!("/api/v1/media/{media_id}/preview.vtt"),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(
+            state
+                .jobs
+                .list_recent(20)
+                .unwrap()
+                .iter()
+                .all(|job| job.kind != "preview_sprite"),
+            "a missing processing provider must not enqueue preview work"
+        );
+        let stream = app
+            .oneshot(request_as(
+                &format!("/api/v1/media/{media_id}/stream"),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(stream.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), original);
+    }
+
+    #[tokio::test]
+    async fn scan_route_reports_scanner_unavailable_without_enqueueing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, csrf) = signed_in(dir.path());
+        let library = dir.path().join("library");
+        std::fs::create_dir_all(&library).unwrap();
+        let source = state.media.add_source(library.to_str().unwrap()).unwrap();
+        state.watchers.set_scanner_available(false);
+        let app = router(state.clone());
+        let response = app
+            .oneshot(request_json(
+                "POST",
+                &format!("/api/v1/sources/{}/scan", source.id),
+                &session,
+                &csrf,
+                "{}".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("media_scanner_unavailable"), "{text}");
+        assert!(
+            state
+                .jobs
+                .list_recent(20)
+                .unwrap()
+                .iter()
+                .all(|job| job.kind != "scan_source"),
+            "the HTTP refusal must happen before enqueue"
+        );
+        // Existing library reads remain available without a scanner.
+        assert_eq!(state.media.list_sources().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -7239,5 +8359,181 @@ mod tests {
             .write_all(&serde_json::to_vec(&document).unwrap())
             .unwrap();
         writer.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_playback_refuses_when_processing_provider_cannot_run_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, csrf) = signed_in(dir.path());
+        let (media_id, _, _) = seed_playable(&state, dir.path());
+        state
+            .db
+            .with_write(|connection| {
+                connection.execute(
+                    "UPDATE media SET video_codec = 'hevc' WHERE id = ?1",
+                    [media_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        state.processing.disable();
+        let app = router(state.clone());
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(request_json(
+                    "POST",
+                    &format!("/api/v1/media/{media_id}/playback"),
+                    &session,
+                    &csrf,
+                    "{}".to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["mode"], "failed");
+            assert_eq!(json["code"], "media_processing_unavailable");
+        }
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(request_json(
+                    "POST",
+                    &format!("/api/v1/media/{media_id}/playback?format=hls"),
+                    &session,
+                    &csrf,
+                    "{}".to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["mode"], "failed");
+            assert_eq!(json["code"], "media_processing_unavailable");
+        }
+        let jobs = state.jobs.list_recent(20).unwrap();
+        assert!(
+            jobs.iter()
+                .all(|job| job.kind != "transcode" && job.kind != "hls_package"),
+            "legacy playback must not dispatch processing work when the provider cannot run it: {jobs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_removal_fails_closed_but_host_management_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, _csrf) = signed_in(dir.path());
+        state.capabilities.write().unwrap().account = false;
+        let app = router(state.clone());
+        for uri in ["/api/v1/media", "/api/v1/feed", "/api/v1/auth/status"] {
+            let response = app
+                .clone()
+                .oneshot(request_as(uri, &session))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("account_unavailable"),
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let response = app
+            .clone()
+            .oneshot(request("/api/v1/health"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(request_as("/api/v1/plugins", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn optional_business_history_share_and_user_state_can_be_removed_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, session, csrf) = signed_in(dir.path());
+        let (media_id, _, _) = seed_playable(&state, dir.path());
+        state.capabilities.write().unwrap().business = false;
+        let app = router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/media", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/plugins", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        state.capabilities.write().unwrap().business = true;
+        state.capabilities.write().unwrap().share = false;
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/share/not-a-token", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/media", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        state.capabilities.write().unwrap().share = true;
+        state.capabilities.write().unwrap().history = false;
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/history", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        state.capabilities.write().unwrap().history = true;
+        state.capabilities.write().unwrap().user_state = false;
+        let response = app
+            .clone()
+            .oneshot(request_as(
+                &format!("/api/v1/media/{media_id}/state"),
+                &session,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Browsing and direct local playback do not depend on the favorite /
+        // progress implementation.
+        let response = app
+            .clone()
+            .oneshot(request_as("/api/v1/media", &session))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .oneshot(request_json(
+                "POST",
+                &format!("/api/v1/media/{media_id}/playback"),
+                &session,
+                &csrf,
+                "{}".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

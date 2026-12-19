@@ -1,0 +1,15 @@
+[package]
+name = "localreel-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel SQLite database driver, migration runner and table ownership map"
+publish = false
+
+[dependencies]
+localreel-foundation = { path = "../localreel-foundation" }
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

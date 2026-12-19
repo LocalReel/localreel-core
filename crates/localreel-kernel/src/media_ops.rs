@@ -84,6 +84,84 @@ pub struct ProbeResult {
     pub streams: Vec<ProbeStream>,
 }
 
+/// Why a probe did not produce metadata.
+///
+/// A probe only reports facts about the input or why reading it failed. It is
+/// never authoritative about whether the file still exists: only a storage walk
+/// can decide that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProbeFailureKind {
+    /// The executable could not be started (missing, not executable, ...).
+    SpawnFailed,
+    /// The tool or the input is temporarily busy.
+    Busy,
+    /// The probe exceeded its time budget.
+    Timeout,
+    /// The caller canceled the probe.
+    Canceled,
+    /// The input is malformed or the installed tool cannot decode it.
+    Unsupported,
+    /// The tool ran, but its output was not usable metadata.
+    InvalidOutput,
+    /// Any other tool-side failure.
+    ToolFailed,
+}
+
+impl ProbeFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpawnFailed => "spawn-failed",
+            Self::Busy => "busy",
+            Self::Timeout => "timeout",
+            Self::Canceled => "canceled",
+            Self::Unsupported => "unsupported",
+            Self::InvalidOutput => "invalid-output",
+            Self::ToolFailed => "tool-failed",
+        }
+    }
+
+    /// Only temporary conditions may consume the bounded job retry budget.
+    /// Missing tools, corrupt inputs and bad output would fail identically on
+    /// every attempt, so they are reported once and left for a later scan.
+    pub const fn retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::Timeout)
+    }
+}
+
+/// A classified probe failure. `message` is safe to show to a signed-in user;
+/// `detail` carries local paths and tool stderr and is never serialized into a
+/// job result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeFailure {
+    pub kind: ProbeFailureKind,
+    pub message: String,
+    #[serde(skip)]
+    pub detail: Option<String>,
+}
+
+impl ProbeFailure {
+    pub fn new(kind: ProbeFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn into_kernel_error(self) -> KernelError {
+        match self.detail {
+            Some(detail) => KernelError::media_detail(self.message, detail),
+            None => KernelError::Media(self.message),
+        }
+    }
+}
+
 /// Input to one ffprobe/ffmpeg invocation.
 ///
 /// Local files are opened directly. Remote sources are served by the host's own
@@ -231,6 +309,9 @@ pub struct HlsRequest<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EncoderSet {
     names: std::collections::BTreeSet<String>,
+    /// True when the table came from an actual `ffmpeg -encoders` run. An
+    /// unread table (`Default`) means "not known", never "no encoders".
+    known: bool,
 }
 
 impl EncoderSet {
@@ -253,7 +334,7 @@ impl EncoderSet {
                 names.insert(name.to_string());
             }
         }
-        Self { names }
+        Self { names, known: true }
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -262,6 +343,11 @@ impl EncoderSet {
 
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
+    }
+
+    /// True when the table was actually read from `ffmpeg -encoders`.
+    pub fn is_known(&self) -> bool {
+        self.known
     }
 
     /// The first accelerator this build supports on this platform.
@@ -360,6 +446,8 @@ pub struct MediaOps {
     hwaccel_preference: HwAccel,
     /// `ffmpeg -encoders`, detected once (the call costs a spawn).
     encoders: Arc<std::sync::OnceLock<EncoderSet>>,
+    /// `ffmpeg -filters`, detected once (tone-map capability).
+    filters: Arc<std::sync::OnceLock<FilterSet>>,
 }
 
 impl MediaOps {
@@ -378,6 +466,7 @@ impl MediaOps {
             transcode_timeout,
             hwaccel_preference: HwAccel::Auto,
             encoders: Arc::new(std::sync::OnceLock::new()),
+            filters: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -390,6 +479,19 @@ impl MediaOps {
     /// The encoders this ffmpeg build reports, detected on first use.
     pub fn encoders(&self) -> &EncoderSet {
         self.encoders.get_or_init(|| self.detect_encoders())
+    }
+
+    /// The filters this ffmpeg build reports, detected on first use.
+    pub fn filters(&self) -> &FilterSet {
+        self.filters.get_or_init(|| self.detect_filters())
+    }
+
+    /// The verified processing capabilities of this installation.
+    ///
+    /// Checks the binary pair and reads the cached encoder/filter tables (one
+    /// spawn each on first use). Only confirmed capabilities are `Available`.
+    pub fn capabilities(&self) -> MediaBackendCapabilities {
+        describe_capabilities(self.capability(), self.encoders(), self.filters())
     }
 
     /// The accelerator to use right now: the configured one when it works,
@@ -413,6 +515,24 @@ impl MediaOps {
                 EncoderSet::parse(&String::from_utf8_lossy(&output.stdout))
             }
             Ok(_) | Err(_) => EncoderSet::default(),
+        }
+    }
+
+    fn detect_filters(&self) -> FilterSet {
+        if !command_available(&self.ffmpeg) {
+            return FilterSet::default();
+        }
+        let mut command = binary_command(&self.ffmpeg);
+        command.args(["-hide_banner", "-filters"]);
+        match run_capture(
+            &mut command,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        ) {
+            Ok(output) if output.status_success => {
+                FilterSet::parse(&String::from_utf8_lossy(&output.stdout))
+            }
+            Ok(_) | Err(_) => FilterSet::default(),
         }
     }
 
@@ -460,6 +580,17 @@ impl MediaOps {
     }
 
     pub fn probe(&self, input: &MediaInput, cancel: &AtomicBool) -> Result<ProbeResult> {
+        self.probe_classified(input, cancel)
+            .map_err(ProbeFailure::into_kernel_error)
+    }
+
+    /// Probe while preserving the distinction between temporary tool failures
+    /// and failures that say nothing about the file's existence.
+    pub fn probe_classified(
+        &self,
+        input: &MediaInput,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<ProbeResult, ProbeFailure> {
         let mut command = binary_command(&self.ffprobe);
         command.args([
             "-v",
@@ -470,20 +601,26 @@ impl MediaOps {
             "-show_streams",
         ]);
         command.arg(input.as_os());
-        let output = run_capture(&mut command, self.probe_timeout, cancel)?;
+        let output = run_capture_raw(&mut command, self.probe_timeout, cancel)
+            .map_err(probe_failure_from_command)?;
         if !output.status_success {
-            // The input path and ffprobe's stderr are diagnostics: the response
-            // body gets the summary, the administrator gets the rest.
-            return Err(KernelError::media_detail(
+            let stderr = tail_text(&output.stderr, 4096);
+            return Err(ProbeFailure::new(
+                classify_probe_stderr(&stderr),
                 "ffprobe could not read this file",
-                format!(
-                    "input={}; stderr: {}",
-                    input.display(),
-                    tail_text(&output.stderr, 4096)
-                ),
-            ));
+            )
+            // The input path and ffprobe's stderr are diagnostics: the
+            // response body gets the summary, the administrator gets the
+            // rest.
+            .with_detail(format!("input={}; stderr: {stderr}", input.display())));
         }
-        parse_probe_json(&output.stdout)
+        parse_probe_json(&output.stdout).map_err(|error| {
+            ProbeFailure::new(
+                ProbeFailureKind::InvalidOutput,
+                "ffprobe returned invalid metadata",
+            )
+            .with_detail(error.to_string())
+        })
     }
 
     pub fn thumbnail(
@@ -703,9 +840,78 @@ impl MediaOps {
         output: &Path,
         preset: &TranscodePreset,
         request: &TranscodeRequest<'_>,
-        mut on_progress: impl FnMut(f64),
+        on_progress: impl FnMut(f64),
     ) -> Result<()> {
         let request = *request;
+        let args = build_transcode_args(input, output, preset, &request.options);
+        self.run_transcode(input, output, args, &request, on_progress)
+    }
+
+    /// Run one negotiated target transcode into `output` as MP4.
+    ///
+    /// Same timeout, cancellation, progress and error-cleanup semantics as
+    /// [`MediaOps::transcode`]; the arguments come from
+    /// [`build_target_transcode_args`]. Targets are planned before this is
+    /// called, so a rejected target never reaches this point.
+    pub fn transcode_target(
+        &self,
+        input: &MediaInput,
+        output: &Path,
+        plan: &TargetTranscodePlan,
+        audio_stream: Option<usize>,
+        request: &TranscodeRequest<'_>,
+        on_progress: impl FnMut(f64),
+    ) -> Result<()> {
+        let request = *request;
+        let args = build_target_transcode_args(input, output, plan, audio_stream);
+        self.run_transcode(input, output, args, &request, on_progress)
+    }
+
+    /// Resolve a requested target against the verified capabilities and the
+    /// cached encoder table. Reads cached discovery state only; no encode runs.
+    pub fn plan_target_transcode(
+        &self,
+        target: &TranscodeTargetSpec,
+        source_is_hdr: bool,
+    ) -> std::result::Result<TargetTranscodePlan, TargetRejection> {
+        plan_target_transcode(&self.capabilities(), self.encoders(), target, source_is_hdr)
+    }
+
+    /// Best-effort HDR detection for the source: reads the video stream's
+    /// `color_transfer`/`color_primaries` metadata with ffprobe.
+    ///
+    /// Returns `false` when the source is SDR, untagged, unreadable or ffprobe
+    /// fails: untagged input cannot be reliably tone-mapped and is emitted as
+    /// 8-bit SDR when a tone-map target asks for SDR.
+    pub fn source_is_hdr(&self, input: &MediaInput, cancel: &AtomicBool) -> bool {
+        let mut command = binary_command(&self.ffprobe);
+        command.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=color_transfer,color_primaries",
+            "-of",
+            "default=nw=1:nk=0",
+        ]);
+        command.arg(input.as_os());
+        match run_capture(&mut command, self.probe_timeout, cancel) {
+            Ok(output) if output.status_success => {
+                color_metadata_is_hdr(&String::from_utf8_lossy(&output.stdout))
+            }
+            _ => false,
+        }
+    }
+
+    fn run_transcode(
+        &self,
+        input: &MediaInput,
+        output: &Path,
+        args: Vec<std::ffi::OsString>,
+        request: &TranscodeRequest<'_>,
+        mut on_progress: impl FnMut(f64),
+    ) -> Result<()> {
         let duration_secs = request.duration_secs;
         let cancel = request.cancel;
         if let Some(parent) = output.parent() {
@@ -713,12 +919,7 @@ impl MediaOps {
         }
 
         let mut command = binary_command(&self.ffmpeg);
-        command.args(build_transcode_args(
-            input,
-            output,
-            preset,
-            &request.options,
-        ));
+        command.args(args);
 
         command
             .stdin(Stdio::null())
@@ -895,31 +1096,143 @@ struct CommandOutput {
     stderr: Vec<u8>,
 }
 
+fn classify_probe_stderr(stderr: &str) -> ProbeFailureKind {
+    let lower = stderr.to_ascii_lowercase();
+    const BUSY: &[&str] = &[
+        "resource busy",
+        "resource temporarily unavailable",
+        "sharing violation",
+        "being used by another process",
+        "os error 32",
+        "os error 33",
+    ];
+    if BUSY.iter().any(|marker| lower.contains(marker)) {
+        return ProbeFailureKind::Busy;
+    }
+    const UNSUPPORTED: &[&str] = &[
+        "unsupported",
+        "not supported",
+        "invalid data found",
+        "protocol not found",
+        "unknown decoder",
+        "codec not found",
+        "could not find codec parameters",
+        "moov atom not found",
+    ];
+    if UNSUPPORTED.iter().any(|marker| lower.contains(marker)) {
+        return ProbeFailureKind::Unsupported;
+    }
+    ProbeFailureKind::ToolFailed
+}
+
+fn is_busy_io(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(16) {
+        return true;
+    }
+    false
+}
+
+enum CommandRunFailure {
+    Spawn {
+        program: String,
+        error: std::io::Error,
+    },
+    StdoutUnavailable,
+    StderrUnavailable,
+    Wait(std::io::Error),
+    Canceled,
+    Timeout(Duration),
+}
+
+impl CommandRunFailure {
+    fn into_kernel_error(self) -> KernelError {
+        match self {
+            Self::Spawn { program, error } => {
+                KernelError::Media(format!("failed to spawn '{program}': {error}"))
+            }
+            Self::StdoutUnavailable => KernelError::Media("child stdout unavailable".into()),
+            Self::StderrUnavailable => KernelError::Media("child stderr unavailable".into()),
+            Self::Wait(error) => {
+                KernelError::Media(format!("failed to query child status: {error}"))
+            }
+            Self::Canceled => KernelError::Media("operation canceled".into()),
+            Self::Timeout(duration) => KernelError::Media(format!(
+                "operation timed out after {} seconds",
+                duration.as_secs()
+            )),
+        }
+    }
+}
+
+fn probe_failure_from_command(failure: CommandRunFailure) -> ProbeFailure {
+    match failure {
+        CommandRunFailure::Spawn { program, error } if is_busy_io(&error) => ProbeFailure::new(
+            ProbeFailureKind::Busy,
+            format!("ffprobe is busy: failed to spawn '{program}': {error}"),
+        ),
+        CommandRunFailure::Spawn { program, error } => ProbeFailure::new(
+            ProbeFailureKind::SpawnFailed,
+            format!("failed to spawn '{program}': {error}"),
+        ),
+        CommandRunFailure::StdoutUnavailable => {
+            ProbeFailure::new(ProbeFailureKind::ToolFailed, "child stdout unavailable")
+        }
+        CommandRunFailure::StderrUnavailable => {
+            ProbeFailure::new(ProbeFailureKind::ToolFailed, "child stderr unavailable")
+        }
+        CommandRunFailure::Wait(error) => ProbeFailure::new(
+            ProbeFailureKind::ToolFailed,
+            format!("failed to query child status: {error}"),
+        ),
+        CommandRunFailure::Canceled => {
+            ProbeFailure::new(ProbeFailureKind::Canceled, "operation canceled")
+        }
+        CommandRunFailure::Timeout(duration) => ProbeFailure::new(
+            ProbeFailureKind::Timeout,
+            format!("operation timed out after {} seconds", duration.as_secs()),
+        ),
+    }
+}
+
 fn run_capture(
     command: &mut Command,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<CommandOutput> {
+    run_capture_raw(command, timeout, cancel).map_err(CommandRunFailure::into_kernel_error)
+}
+
+fn run_capture_raw(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> std::result::Result<CommandOutput, CommandRunFailure> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = command.spawn().map_err(|error| {
-        KernelError::Media(format!(
-            "failed to spawn '{}': {error}",
-            command.get_program().to_string_lossy()
-        ))
-    })?;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .spawn()
+        .map_err(|error| CommandRunFailure::Spawn { program, error })?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| KernelError::Media("child stdout unavailable".into()))?;
+        .ok_or(CommandRunFailure::StdoutUnavailable)?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| KernelError::Media("child stderr unavailable".into()))?;
+        .ok_or(CommandRunFailure::StderrUnavailable)?;
 
     let stdout_reader = thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -941,21 +1254,16 @@ fn run_capture(
             Ok(None) => {}
             Err(error) => {
                 terminate(&mut child);
-                break Err(KernelError::Media(format!(
-                    "failed to query child status: {error}"
-                )));
+                break Err(CommandRunFailure::Wait(error));
             }
         }
         if cancel.load(Ordering::Relaxed) {
             terminate(&mut child);
-            break Err(KernelError::Media("operation canceled".into()));
+            break Err(CommandRunFailure::Canceled);
         }
         if started.elapsed() >= timeout {
             terminate(&mut child);
-            break Err(KernelError::Media(format!(
-                "operation timed out after {} seconds",
-                timeout.as_secs()
-            )));
+            break Err(CommandRunFailure::Timeout(timeout));
         }
         thread::sleep(Duration::from_millis(25));
     };
@@ -1346,6 +1654,26 @@ fn tail_text(bytes: &[u8], max: usize) -> String {
 mod tests {
     use super::*;
 
+    fn fake_binary(dir: &Path, name: &str, windows_body: &str, unix_body: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            let path = dir.join(format!("{name}.cmd"));
+            std::fs::write(&path, windows_body).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            let _ = windows_body;
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = dir.join(name);
+            std::fs::write(&path, unix_body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
     #[test]
     fn parses_probe_json() {
         let json = br#"{
@@ -1362,6 +1690,105 @@ mod tests {
         assert_eq!(result.video_codec.as_deref(), Some("h264"));
         assert_eq!(result.audio_codec.as_deref(), Some("aac"));
         assert_eq!(result.bitrate, Some(800_000));
+    }
+
+    #[test]
+    fn probe_command_failures_are_classified() {
+        assert_eq!(
+            classify_probe_stderr("Error opening input: Device or resource busy"),
+            ProbeFailureKind::Busy
+        );
+        assert_eq!(
+            classify_probe_stderr("Invalid data found when processing input"),
+            ProbeFailureKind::Unsupported
+        );
+        assert_eq!(
+            classify_probe_stderr("an unexpected tool failure"),
+            ProbeFailureKind::ToolFailed
+        );
+        assert!(ProbeFailureKind::Busy.retryable());
+        assert!(ProbeFailureKind::Timeout.retryable());
+        assert!(!ProbeFailureKind::SpawnFailed.retryable());
+        assert!(!ProbeFailureKind::Canceled.retryable());
+        assert!(!ProbeFailureKind::Unsupported.retryable());
+        assert!(!ProbeFailureKind::InvalidOutput.retryable());
+        assert!(!ProbeFailureKind::ToolFailed.retryable());
+    }
+
+    #[test]
+    fn missing_probe_binary_is_a_spawn_failure_not_a_media_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let ops = MediaOps::new(
+            dir.path().join("no-ffmpeg.exe"),
+            dir.path().join("no-ffprobe.exe"),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let failure = ops
+            .probe_classified(
+                &MediaInput::path(dir.path().join("a.mp4")),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(failure.kind, ProbeFailureKind::SpawnFailed);
+        assert!(!failure.kind.retryable());
+        let error = ops
+            .probe(
+                &MediaInput::path(dir.path().join("a.mp4")),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("failed to spawn"));
+    }
+
+    #[test]
+    fn invalid_probe_output_is_classified() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffprobe = fake_binary(
+            dir.path(),
+            "fake_ffprobe",
+            "@echo off\r\necho not-json\r\nexit /b 0\r\n",
+            "#!/bin/sh\necho not-json\n",
+        );
+        let ops = MediaOps::new(
+            ffprobe.clone(),
+            ffprobe,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let input = dir.path().join("a.mp4");
+        std::fs::write(&input, b"not a real video").unwrap();
+        let failure = ops
+            .probe_classified(&MediaInput::path(input), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(failure.kind, ProbeFailureKind::InvalidOutput);
+    }
+
+    #[test]
+    fn a_hanging_probe_is_classified_as_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffprobe = fake_binary(
+            dir.path(),
+            "slow_ffprobe",
+            "@echo off\r\nping -n 10 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 10\n",
+        );
+        let ops = MediaOps::new(
+            ffprobe.clone(),
+            ffprobe,
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let input = dir.path().join("a.mp4");
+        std::fs::write(&input, b"not a real video").unwrap();
+        let failure = ops
+            .probe_classified(&MediaInput::path(input), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(failure.kind, ProbeFailureKind::Timeout);
+        assert!(failure.kind.retryable());
     }
 
     #[cfg(windows)]
@@ -1807,5 +2234,1827 @@ Encoders:
         let playlist = std::fs::read_to_string(output.join("index.m3u8")).unwrap();
         assert!(playlist.starts_with("#EXTM3U"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// --- verified processing capabilities (T08 compatible-backend isolation) -----
+//
+// Everything below is derived from checks that actually ran: the ffmpeg
+// binary pair (`FfmpegCapability`), the encoder table the ffmpeg binary printed
+// and the filter table it printed. A capability is never inferred from a
+// requested target or a client declaration, and an unread table is `Unknown`,
+// never "supported".
+
+/// Tri-state availability of one processing capability.
+///
+/// `Available` means the installation was checked and the capability is usable;
+/// `Missing` means it was checked and cannot be used; `Unknown` means it could
+/// not be confirmed (for example the encoder table could not be read) and must
+/// never be treated as usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapabilityState {
+    /// Confirmed usable on this installation.
+    Available,
+    /// Confirmed unavailable (tool, encoder or filter absent, or not
+    /// implemented by the adapter).
+    Missing,
+    /// Not confirmed either way; must not be scheduled.
+    #[default]
+    Unknown,
+}
+
+impl CapabilityState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// True only when the capability was confirmed on this installation.
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+/// Target video codec families the compatible adapter can encode, paired with
+/// the ffmpeg CPU encoder names checked in `ffmpeg -encoders` (preference
+/// order). Anything outside this table is rejected for a target transcode.
+///
+/// Hardware encoders are an optimisation on top of these CPU encoders and
+/// never make an otherwise missing codec available.
+pub const TARGET_VIDEO_ENCODERS: &[(&str, &[&str])] =
+    &[("h264", &["libx264"]), ("hevc", &["libx265"])];
+
+/// Target audio codec families the compatible adapter can encode, paired with
+/// the ffmpeg encoder names checked in `ffmpeg -encoders` (preference order).
+pub const TARGET_AUDIO_ENCODERS: &[(&str, &[&str])] =
+    &[("aac", &["aac"]), ("mp3", &["libmp3lame", "libshine"])];
+
+/// Normalize a target codec name or alias to the name used by the target
+/// tables (`h264`, `hevc`, `aac`, `mp3`); `copy` is returned as `"copy"`.
+pub fn normalize_target_codec(raw: &str) -> String {
+    let value = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    match value.as_str() {
+        "avc" | "avc1" | "h.264" | "x264" | "libx264" | "h264" => "h264".to_string(),
+        "h265" | "h.265" | "x265" | "libx265" | "hevc" => "hevc".to_string(),
+        "libfdk-aac" | "aac" => "aac".to_string(),
+        "libmp3lame" | "libshine" | "mp3" => "mp3".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// CPU encoder candidates for a target video codec family, or `None` when the
+/// adapter does not support that target codec.
+pub fn video_target_encoders(codec: &str) -> Option<&'static [&'static str]> {
+    let token = normalize_target_codec(codec);
+    TARGET_VIDEO_ENCODERS
+        .iter()
+        .find(|(name, _)| *name == token)
+        .map(|(_, encoders)| *encoders)
+}
+
+/// CPU encoder candidates for a target audio codec family, or `None` when the
+/// adapter does not support that target codec.
+pub fn audio_target_encoders(codec: &str) -> Option<&'static [&'static str]> {
+    let token = normalize_target_codec(codec);
+    TARGET_AUDIO_ENCODERS
+        .iter()
+        .find(|(name, _)| *name == token)
+        .map(|(_, encoders)| *encoders)
+}
+
+/// Resolve the ffmpeg encoder for a target video codec family from the
+/// confirmed encoder table. `None` when the target codec is unsupported or no
+/// candidate encoder is present.
+pub fn encoder_for_video_codec(codec: &str, encoders: &EncoderSet) -> Option<&'static str> {
+    video_target_encoders(codec)?
+        .iter()
+        .copied()
+        .find(|encoder| encoders.has(encoder))
+}
+
+/// Resolve the ffmpeg encoder for a target audio codec family from the
+/// confirmed encoder table.
+pub fn encoder_for_audio_codec(codec: &str, encoders: &EncoderSet) -> Option<&'static str> {
+    audio_target_encoders(codec)?
+        .iter()
+        .copied()
+        .find(|encoder| encoders.has(encoder))
+}
+
+/// The filters an ffmpeg build reports (`ffmpeg -filters`).
+///
+/// Verified the same way as [`EncoderSet`]: an unread table (`Default`) means
+/// "unknown", never "no filters".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterSet {
+    names: std::collections::BTreeSet<String>,
+    known: bool,
+}
+
+impl FilterSet {
+    /// Parse the table printed by `ffmpeg -hide_banner -filters`.
+    pub fn parse(text: &str) -> Self {
+        let mut names = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let Some(_flags) = fields.next() else {
+                continue;
+            };
+            let Some(name) = fields.next() else {
+                continue;
+            };
+            if name.len() > 1
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+            {
+                names.insert(name.to_string());
+            }
+        }
+        Self { names, known: true }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    /// True when the table was actually read from `ffmpeg -filters`.
+    pub fn is_known(&self) -> bool {
+        self.known
+    }
+}
+
+/// Confirmed encoder families for one media kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecCapabilities {
+    /// Overall state of this encoder table: `Available` means the table was
+    /// read and `codecs` is exhaustive, `Missing` means ffmpeg is absent (no
+    /// encoder is usable), `Unknown` means the table could not be read.
+    pub state: CapabilityState,
+    /// Target codec families with a confirmed CPU encoder, sorted.
+    pub codecs: Vec<String>,
+}
+
+impl Default for CodecCapabilities {
+    fn default() -> Self {
+        Self {
+            state: CapabilityState::Unknown,
+            codecs: Vec::new(),
+        }
+    }
+}
+
+impl CodecCapabilities {
+    /// State of one target codec family. A codec absent from a confirmed table
+    /// is `Missing`; an unread table stays `Unknown`.
+    pub fn state_of(&self, codec: &str) -> CapabilityState {
+        match self.state {
+            CapabilityState::Available => {
+                let token = normalize_target_codec(codec);
+                if self.codecs.contains(&token) {
+                    CapabilityState::Available
+                } else {
+                    CapabilityState::Missing
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// Verified description of what the installed FFmpeg-compatible backend can do.
+///
+/// Built only from checks that actually ran: the ffmpeg/ffprobe pair
+/// ([`FfmpegCapability`]), the encoder table the ffmpeg binary printed and the
+/// filter table it printed. The old pair capability keeps its meaning: nothing
+/// ffmpeg-backed is available unless the pair is `Full`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaBackendCapabilities {
+    /// Old binary-pair capability; `Full`/`ProbeOnly`/`Missing` semantics are
+    /// unchanged.
+    pub ffmpeg_capability: FfmpegCapability,
+    /// Metadata probe via ffprobe.
+    pub probe: CapabilityState,
+    /// Single-frame thumbnail via ffmpeg.
+    pub thumbnail: CapabilityState,
+    /// Preview sprite sheet via ffmpeg.
+    pub preview: CapabilityState,
+    /// Container rewrite / mux without re-encoding via ffmpeg. This is also
+    /// the muxer that writes audio-only and copy-video target outputs.
+    pub remux: CapabilityState,
+    /// Audio target codecs with a confirmed encoder (`aac`, `mp3`).
+    pub audio_encoders: CodecCapabilities,
+    /// Video target codecs with a confirmed CPU encoder (`h264`, `hevc`).
+    pub video_encoders: CodecCapabilities,
+    /// HLS packaging. The packaging command encodes H.264/AAC and segments
+    /// itself; `Available` only when ffmpeg plus `libx264` and `aac` encoders
+    /// are confirmed.
+    pub hls_packaging: CapabilityState,
+    /// Subtitle burn-in. Confirmed `Missing`: the compatible adapter drops
+    /// subtitles (`-sn`) and has no burn-in command.
+    pub subtitle_burn_in: CapabilityState,
+    /// Hardware acceleration usable as an optimisation. `Available` when an
+    /// encoder for this platform is compiled into ffmpeg; actual device
+    /// operation is not verified here and the old encode path falls back to
+    /// the CPU.
+    pub hardware_acceleration: CapabilityState,
+    /// HDR-to-SDR tone mapping for a tone-map target. Requires the `zscale`
+    /// and `tonemap` filters; SDR/untagged input needs no filter.
+    pub tone_map_sdr: CapabilityState,
+}
+
+/// Derive the verified capability description from discovery results.
+///
+/// Pure: the caller passes the pair capability and the parsed encoder/filter
+/// tables, so every Full / ProbeOnly / Missing / missing-encoder combination is
+/// testable without binaries. Rules:
+///
+/// * `probe` needs ffprobe; `thumbnail`, `preview`, `remux` need the full pair.
+/// * Codec families are listed only when ffmpeg is usable and the encoder table
+///   was read; an unread table yields `Unknown` with an empty list.
+/// * `hls_packaging` needs `libx264` and `aac` (the packaging command hardcodes
+///   both; a missing encoder reports `Missing`, never "maybe").
+/// * `hardware_acceleration` reports whether an accelerator encoder for this
+///   platform is compiled in; it is never a substitute for a CPU encoder.
+/// * `subtitle_burn_in` is `Missing`: the current adapter does not implement it.
+/// * `tone_map_sdr` needs both the `zscale` and `tonemap` filters.
+pub fn describe_capabilities(
+    capability: FfmpegCapability,
+    encoders: &EncoderSet,
+    filters: &FilterSet,
+) -> MediaBackendCapabilities {
+    let ffmpeg_ok = capability.can_transcode();
+    let probe_state = if capability.can_probe() {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Missing
+    };
+    let ffmpeg_state = if ffmpeg_ok {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Missing
+    };
+    let table_state = if !ffmpeg_ok {
+        CapabilityState::Missing
+    } else if encoders.is_known() {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Unknown
+    };
+    let codecs = |supported: &[(&str, &[&str])]| -> CodecCapabilities {
+        if table_state != CapabilityState::Available {
+            return CodecCapabilities {
+                state: table_state,
+                codecs: Vec::new(),
+            };
+        }
+        let mut found: Vec<String> = supported
+            .iter()
+            .filter(|(_, candidates)| candidates.iter().any(|encoder| encoders.has(encoder)))
+            .map(|(codec, _)| (*codec).to_string())
+            .collect();
+        found.sort();
+        CodecCapabilities {
+            state: CapabilityState::Available,
+            codecs: found,
+        }
+    };
+    let hls_packaging = if !ffmpeg_ok {
+        CapabilityState::Missing
+    } else if !encoders.is_known() {
+        CapabilityState::Unknown
+    } else if encoders.has("libx264") && encoders.has("aac") {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Missing
+    };
+    let hardware_acceleration = if !ffmpeg_ok {
+        CapabilityState::Missing
+    } else if !encoders.is_known() {
+        CapabilityState::Unknown
+    } else if resolve_hwaccel(HwAccel::Auto, encoders) != HwAccel::None {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Missing
+    };
+    let tone_map_sdr = if !ffmpeg_ok {
+        CapabilityState::Missing
+    } else if !filters.is_known() {
+        CapabilityState::Unknown
+    } else if filters.has("zscale") && filters.has("tonemap") {
+        CapabilityState::Available
+    } else {
+        CapabilityState::Missing
+    };
+    MediaBackendCapabilities {
+        ffmpeg_capability: capability,
+        probe: probe_state,
+        thumbnail: ffmpeg_state,
+        preview: ffmpeg_state,
+        remux: ffmpeg_state,
+        audio_encoders: codecs(TARGET_AUDIO_ENCODERS),
+        video_encoders: codecs(TARGET_VIDEO_ENCODERS),
+        hls_packaging,
+        subtitle_burn_in: CapabilityState::Missing,
+        hardware_acceleration,
+        tone_map_sdr,
+    }
+}
+
+/// Source of a verified capability description.
+///
+/// [`MediaOps`] is the production implementation (the FFmpeg-compatible
+/// adapter); tests and diagnostics inject [`FakeCapabilityProvider`] so Full,
+/// ProbeOnly, Missing and missing-encoder combinations need no binaries.
+pub trait MediaCapabilityProvider {
+    fn media_capabilities(&self) -> MediaBackendCapabilities;
+}
+
+/// Fake encoder table covering every target codec the adapter supports plus
+/// platform hardware encoders (used by [`FakeCapabilityProvider::full`]).
+pub const FAKE_FULL_ENCODER_TABLE: &str = "\
+ V....D libx264              H.264 (codec h264)\n \
+ V....D libx265              HEVC (codec hevc)\n \
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n \
+ V....D h264_videotoolbox    VideoToolbox H.264 encoder\n \
+ A....D aac                  AAC (Advanced Audio Coding)\n \
+ A....D libmp3lame           libmp3lame MP3 (codec mp3)\n";
+
+/// Fake filter table with the two filters HDR-to-SDR tone mapping needs.
+pub const FAKE_TONE_MAP_FILTER_TABLE: &str = "\
+ TSC zscale              V->V       Apply resizing, colorspace and bit depth conversion.\n \
+ .S. tonemap             V->V       Conversion to/from different dynamic ranges.\n";
+
+/// Injectable fake capability provider for tests and diagnostics.
+///
+/// It only describes capabilities; it never executes media operations. The
+/// real adapter remains [`MediaOps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeCapabilityProvider {
+    capabilities: MediaBackendCapabilities,
+}
+
+impl FakeCapabilityProvider {
+    /// Wrap an explicit capability description.
+    pub fn new(capabilities: MediaBackendCapabilities) -> Self {
+        Self { capabilities }
+    }
+
+    /// Describe from fake discovery results (no process is run).
+    pub fn from_discovery(
+        capability: FfmpegCapability,
+        encoders: &EncoderSet,
+        filters: &FilterSet,
+    ) -> Self {
+        Self::new(describe_capabilities(capability, encoders, filters))
+    }
+
+    /// Full install with fake encoder and filter tables.
+    pub fn with_encoder_table(encoders: &str, filters: &str) -> Self {
+        Self::from_discovery(
+            FfmpegCapability::Full,
+            &EncoderSet::parse(encoders),
+            &FilterSet::parse(filters),
+        )
+    }
+
+    /// Full install with every target codec, HLS packaging, hardware
+    /// acceleration and tone mapping confirmed.
+    pub fn full() -> Self {
+        Self::with_encoder_table(FAKE_FULL_ENCODER_TABLE, FAKE_TONE_MAP_FILTER_TABLE)
+    }
+
+    /// Probe-only install: ffprobe works, nothing encodes.
+    pub fn probe_only() -> Self {
+        Self::from_discovery(
+            FfmpegCapability::ProbeOnly,
+            &EncoderSet::default(),
+            &FilterSet::default(),
+        )
+    }
+
+    /// Missing install: neither binary works.
+    pub fn missing() -> Self {
+        Self::from_discovery(
+            FfmpegCapability::Missing,
+            &EncoderSet::default(),
+            &FilterSet::default(),
+        )
+    }
+
+    pub fn capabilities(&self) -> &MediaBackendCapabilities {
+        &self.capabilities
+    }
+}
+
+impl MediaCapabilityProvider for FakeCapabilityProvider {
+    fn media_capabilities(&self) -> MediaBackendCapabilities {
+        self.capabilities.clone()
+    }
+}
+
+// --- negotiated target transcode (T04 target execution, T08 adapter side) ----
+
+/// Default H.264 quality for a negotiated target transcode (T04 targets carry
+/// constraints, not a typed preset).
+pub const TARGET_H264_CRF: u8 = 23;
+/// Default HEVC quality for a negotiated target transcode.
+pub const TARGET_HEVC_CRF: u8 = 26;
+/// Default speed preset for a target video re-encode.
+pub const TARGET_ENCODER_SPEED: &str = "veryfast";
+/// Default bitrate for a target audio re-encode.
+pub const TARGET_AUDIO_BITRATE: &str = "160k";
+
+/// Filter chain that tone-maps HDR-tagged input to 8-bit SDR (BT.709).
+///
+/// Verified against an HDR10-tagged (`smpte2084`/`bt2020`) sample: the output
+/// is 8-bit `yuv420p` tagged BT.709. SDR/untagged input cannot take this chain
+/// (zimg has no 8-bit linear path and no colorspace metadata to follow), so it
+/// is never applied to untagged input.
+pub const TONE_MAP_SDR_FILTER: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+
+/// Requested target for one negotiated transcode: the adapter-side subset of
+/// the T04 `PlaybackTarget`.
+///
+/// The media layer maps a `PlaybackTarget` into this after checking its static
+/// shape; [`plan_target_transcode`] resolves it against the verified
+/// capabilities and encoder table. Fields outside the supported matrix are
+/// rejected, never silently ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscodeTargetSpec {
+    /// Target container; only `mp4` is executable by the transcode job.
+    pub container: Option<String>,
+    /// `copy`, `h264`, `hevc`, or `None` for an audio-only output.
+    pub video_codec: Option<String>,
+    /// `copy`, `aac`, `mp3`, or `None` for a video-only output.
+    pub audio_codec: Option<String>,
+    /// Video bitrate ceiling in bits per second.
+    pub video_bitrate_bps: Option<u64>,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    /// Maximum output bit depth; the target path emits 8-bit 4:2:0 for any
+    /// cap of 8 or more and rejects caps below 8.
+    pub max_bit_depth: Option<u8>,
+    /// Tone-map HDR input to SDR (T04 `hdr = Some(Sdr)`).
+    pub tone_map_sdr: bool,
+}
+
+/// A target the compatible backend refuses to execute.
+///
+/// Rejection happens before any output is created; callers must not report
+/// success, and T05 can preflight with it to avoid enqueueing the job at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetRejection {
+    /// Stable machine-readable code (for example `video-encoder-missing`).
+    pub code: &'static str,
+    /// Human-readable detail for logs and job errors.
+    pub message: String,
+}
+
+impl TargetRejection {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Resolved video plan for one target transcode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetVideoStream {
+    /// Target video codec family (`copy`, `h264`, `hevc`).
+    pub codec: String,
+    /// `copy`, or the resolved ffmpeg CPU encoder name (`libx264`, `libx265`).
+    pub encoder: String,
+    /// Video bitrate ceiling (bits/s), applied as `-maxrate`/`-bufsize`.
+    pub max_bitrate_bps: Option<u64>,
+    /// Even-rounded caps; scaling never upscales.
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+}
+
+/// Resolved audio plan for one target transcode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetAudioStream {
+    /// Target audio codec family (`copy`, `aac`, `mp3`).
+    pub codec: String,
+    /// `copy`, or the resolved ffmpeg encoder name (`aac`, `libmp3lame`, ...).
+    pub encoder: String,
+}
+
+/// Fully resolved plan for one negotiated target transcode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetTranscodePlan {
+    /// Video stream plan; `None` for an audio-only output.
+    pub video: Option<TargetVideoStream>,
+    /// Audio stream plan; `None` for a video-only output.
+    pub audio: Option<TargetAudioStream>,
+    /// Apply the HDR-to-SDR tone-map filter chain (the source was detected as
+    /// HDR and the target asked for SDR).
+    pub tone_map: bool,
+    /// Force an 8-bit 4:2:0 output pixel format.
+    pub eight_bit: bool,
+}
+
+/// Resolve a requested target against verified capabilities and the confirmed
+/// encoder table.
+///
+/// Pure: no process is spawned. `source_is_hdr` only decides whether a
+/// tone-map request needs the filter chain; an SDR/untagged source is already
+/// SDR and is emitted as 8-bit 4:2:0 without one. `hardware_acceleration` is
+/// not part of the target: the target path encodes on the confirmed CPU
+/// encoders (the old preset path keeps hardware acceleration and CPU fallback).
+pub fn plan_target_transcode(
+    capabilities: &MediaBackendCapabilities,
+    encoders: &EncoderSet,
+    target: &TranscodeTargetSpec,
+    source_is_hdr: bool,
+) -> std::result::Result<TargetTranscodePlan, TargetRejection> {
+    fn reject<T>(
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> std::result::Result<T, TargetRejection> {
+        Err(TargetRejection::new(code, message))
+    }
+
+    // 1. The old pair capability stays authoritative: no ffmpeg-backed target
+    //    runs unless the pair is Full and the remux/mux path is available.
+    if capabilities.ffmpeg_capability != FfmpegCapability::Full {
+        return reject(
+            "backend-missing",
+            format!(
+                "ffmpeg/ffprobe are not fully available ({})",
+                capabilities.ffmpeg_capability.as_str()
+            ),
+        );
+    }
+    match capabilities.remux {
+        CapabilityState::Available => {}
+        CapabilityState::Unknown => {
+            return reject(
+                "backend-unknown",
+                "the ffmpeg mux/remux path could not be confirmed",
+            );
+        }
+        CapabilityState::Missing => {
+            return reject("backend-missing", "ffmpeg is not available");
+        }
+    }
+
+    // 2. Container: the transcode job only produces MP4. HLS is a different
+    //    job and a different old path; non-MP4 targets are rejected.
+    match target
+        .container
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4") => {}
+        Some("hls") => {
+            return reject(
+                "target-container-unsupported",
+                "HLS targets are executed by the hls_package job; the transcode handler only produces mp4",
+            );
+        }
+        Some(other) => {
+            return reject(
+                "target-container-unsupported",
+                format!(
+                    "transcode target container '{other}' is not supported; only mp4 is produced"
+                ),
+            );
+        }
+        None => {
+            return reject(
+                "target-container-unsupported",
+                "target.container is required and must be \"mp4\"",
+            );
+        }
+    }
+
+    // 3. HDR: only tone-map to SDR is implemented; when demanded, the filters
+    //    it needs must have been confirmed.
+    if target.tone_map_sdr && !capabilities.tone_map_sdr.is_available() {
+        return match capabilities.tone_map_sdr {
+            CapabilityState::Unknown => reject(
+                "tone-map-unknown",
+                "HDR-to-SDR tone mapping could not be confirmed (filter table unread)",
+            ),
+            _ => reject(
+                "tone-map-unavailable",
+                "HDR-to-SDR tone mapping requires the ffmpeg zscale and tonemap filters, which are not available",
+            ),
+        };
+    }
+
+    // 4. Codec targets: `copy` or a target family from the static support
+    //    table; everything else is rejected explicitly.
+    enum VideoRequest {
+        Copy,
+        Encode(String),
+    }
+    let video = match target.video_codec.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().eq_ignore_ascii_case("copy") => Some(VideoRequest::Copy),
+        Some(raw) => {
+            let token = normalize_target_codec(raw);
+            if video_target_encoders(&token).is_none() {
+                return reject(
+                    "unsupported-video-target",
+                    format!(
+                        "unsupported video target codec '{}'; supported targets: h264, hevc (or copy)",
+                        raw.trim()
+                    ),
+                );
+            }
+            Some(VideoRequest::Encode(token))
+        }
+    };
+    enum AudioRequest {
+        Copy,
+        Encode(String),
+    }
+    let audio = match target.audio_codec.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().eq_ignore_ascii_case("copy") => Some(AudioRequest::Copy),
+        Some(raw) => {
+            let token = normalize_target_codec(raw);
+            if audio_target_encoders(&token).is_none() {
+                return reject(
+                    "unsupported-audio-target",
+                    format!(
+                        "unsupported audio target codec '{}'; supported targets: aac, mp3 (or copy)",
+                        raw.trim()
+                    ),
+                );
+            }
+            Some(AudioRequest::Encode(token))
+        }
+    };
+    if video.is_none() && audio.is_none() {
+        return reject(
+            "empty-target",
+            "target has neither a video nor an audio stream to produce",
+        );
+    }
+
+    // 5. Constraints only apply to a re-encoded video stream.
+    let has_video_constraints = target.video_bitrate_bps.is_some()
+        || target.max_width.is_some()
+        || target.max_height.is_some()
+        || target.max_bit_depth.is_some()
+        || target.tone_map_sdr;
+    if video.is_none() && has_video_constraints {
+        return reject(
+            "constraints-require-video",
+            "target carries video bitrate/resolution/bit-depth/HDR constraints but no video stream",
+        );
+    }
+    if matches!(video, Some(VideoRequest::Copy)) && has_video_constraints {
+        return reject(
+            "constraints-require-reencode",
+            "video copy cannot apply bitrate/resolution/bit-depth/tone-map constraints; choose a video encoder target",
+        );
+    }
+    if target.video_bitrate_bps == Some(0) {
+        return reject("invalid-target", "video_bitrate_bps must be greater than 0");
+    }
+    let even_cap =
+        |value: Option<u32>, field: &str| -> std::result::Result<Option<u32>, TargetRejection> {
+            match value {
+                None => Ok(None),
+                Some(cap) if cap < 2 => Err(TargetRejection::new(
+                    "invalid-target",
+                    format!("{field} must be at least 2 pixels"),
+                )),
+                // yuv420p needs even dimensions; cap rounded down still obeys the limit.
+                Some(cap) => Ok(Some(cap - (cap % 2))),
+            }
+        };
+    let max_width = even_cap(target.max_width, "max_width")?;
+    let max_height = even_cap(target.max_height, "max_height")?;
+    if let Some(depth) = target.max_bit_depth {
+        if depth < 8 {
+            return reject(
+                "invalid-target",
+                format!(
+                    "max_bit_depth {depth} is not supported; the target path emits at least 8-bit 4:2:0"
+                ),
+            );
+        }
+    }
+
+    // 6. Resolve encoders from the confirmed table; a missing or unconfirmed
+    //    encoder is a rejection, never a silent fallback to another codec.
+    let video_stream = match video {
+        None => None,
+        Some(VideoRequest::Copy) => Some(TargetVideoStream {
+            codec: "copy".to_string(),
+            encoder: "copy".to_string(),
+            max_bitrate_bps: None,
+            max_width: None,
+            max_height: None,
+        }),
+        Some(VideoRequest::Encode(codec)) => {
+            match capabilities.video_encoders.state_of(&codec) {
+                CapabilityState::Available => {}
+                CapabilityState::Unknown => {
+                    return reject(
+                        "video-encoder-unknown",
+                        format!(
+                            "video target '{codec}' could not be confirmed (encoder table unread)"
+                        ),
+                    );
+                }
+                CapabilityState::Missing => {
+                    let candidates = video_target_encoders(&codec)
+                        .map(|list| list.join(" or "))
+                        .unwrap_or_default();
+                    return reject(
+                        "video-encoder-missing",
+                        format!(
+                            "video target '{codec}' requires an ffmpeg encoder ({candidates}) that is not available"
+                        ),
+                    );
+                }
+            }
+            let Some(encoder) = encoder_for_video_codec(&codec, encoders) else {
+                return reject(
+                    "video-encoder-missing",
+                    format!("video target '{codec}' has no confirmed ffmpeg encoder"),
+                );
+            };
+            Some(TargetVideoStream {
+                codec,
+                encoder: encoder.to_string(),
+                max_bitrate_bps: target.video_bitrate_bps,
+                max_width,
+                max_height,
+            })
+        }
+    };
+    let audio_stream = match audio {
+        None => None,
+        Some(AudioRequest::Copy) => Some(TargetAudioStream {
+            codec: "copy".to_string(),
+            encoder: "copy".to_string(),
+        }),
+        Some(AudioRequest::Encode(codec)) => {
+            match capabilities.audio_encoders.state_of(&codec) {
+                CapabilityState::Available => {}
+                CapabilityState::Unknown => {
+                    return reject(
+                        "audio-encoder-unknown",
+                        format!(
+                            "audio target '{codec}' could not be confirmed (encoder table unread)"
+                        ),
+                    );
+                }
+                CapabilityState::Missing => {
+                    let candidates = audio_target_encoders(&codec)
+                        .map(|list| list.join(" or "))
+                        .unwrap_or_default();
+                    return reject(
+                        "audio-encoder-missing",
+                        format!(
+                            "audio target '{codec}' requires an ffmpeg encoder ({candidates}) that is not available"
+                        ),
+                    );
+                }
+            }
+            let Some(encoder) = encoder_for_audio_codec(&codec, encoders) else {
+                return reject(
+                    "audio-encoder-missing",
+                    format!("audio target '{codec}' has no confirmed ffmpeg encoder"),
+                );
+            };
+            Some(TargetAudioStream {
+                codec,
+                encoder: encoder.to_string(),
+            })
+        }
+    };
+
+    // 7. Output pixel policy: tone-map or any bit-depth cap emits 8-bit 4:2:0
+    //    (which satisfies every cap >= 8); otherwise the source pixel format is
+    //    left to the encoder, like the old transcode path.
+    let tone_map = target.tone_map_sdr && source_is_hdr;
+    let eight_bit = target.tone_map_sdr || target.max_bit_depth.is_some();
+    Ok(TargetTranscodePlan {
+        video: video_stream,
+        audio: audio_stream,
+        tone_map,
+        eight_bit,
+    })
+}
+
+/// No-upscale scale filter for target resolution caps (even already guaranteed
+/// by [`plan_target_transcode`]).
+fn scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> Option<String> {
+    match (max_width, max_height) {
+        (Some(width), Some(height)) => Some(format!(
+            "scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        )),
+        (Some(width), None) => Some(format!("scale=w='min(iw,{width})':h=-2")),
+        (None, Some(height)) => Some(format!("scale=w=-2:h='min(ih,{height})'")),
+        (None, None) => None,
+    }
+}
+
+/// Build the ffmpeg arguments for a negotiated target transcode.
+///
+/// Pure: every target cell is covered by argument snapshot tests instead of a
+/// real encode. The output is always MP4 (`-movflags +faststart -f mp4`).
+/// Audio-only targets map only audio; video-only targets map only video.
+/// `copy` streams drop every encoder-only flag; a video re-encode carries
+/// `-maxrate`/`-bufsize` for a bitrate ceiling, a no-upscale `-vf scale=...`
+/// for resolution caps, the tone-map chain for HDR→SDR and `-pix_fmt yuv420p`
+/// for 8-bit output. Hardware acceleration is not used on this path.
+pub fn build_target_transcode_args(
+    input: &MediaInput,
+    output: &Path,
+    plan: &TargetTranscodePlan,
+    audio_stream: Option<usize>,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+
+    fn text(value: &str) -> OsString {
+        OsString::from(value)
+    }
+
+    let mut args: Vec<OsString> = ["-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i"]
+        .iter()
+        .map(|value| text(value))
+        .collect();
+    args.push(input.as_os());
+    if plan.video.is_some() {
+        args.extend(["-map", "0:v:0"].iter().map(|value| text(value)));
+    }
+    if plan.audio.is_some() {
+        args.push(text("-map"));
+        args.push(text(&audio_map(audio_stream)));
+    }
+    args.extend(
+        ["-sn", "-dn", "-map_chapters", "-1"]
+            .iter()
+            .map(|value| text(value)),
+    );
+
+    if let Some(video) = &plan.video {
+        if video.encoder == "copy" {
+            args.extend(["-c:v", "copy"].iter().map(|value| text(value)));
+        } else {
+            let mut filters: Vec<String> = Vec::new();
+            if plan.tone_map {
+                filters.push(TONE_MAP_SDR_FILTER.to_string());
+            }
+            if let Some(scale) = scale_filter(video.max_width, video.max_height) {
+                filters.push(scale);
+            }
+            if !filters.is_empty() {
+                args.push(text("-vf"));
+                args.push(text(&filters.join(",")));
+            }
+            args.push(text("-c:v"));
+            args.push(text(&video.encoder));
+            args.extend(
+                ["-preset", TARGET_ENCODER_SPEED]
+                    .iter()
+                    .map(|value| text(value)),
+            );
+            let crf = if video.codec == "hevc" {
+                TARGET_HEVC_CRF
+            } else {
+                TARGET_H264_CRF
+            };
+            args.push(text("-crf"));
+            args.push(text(&crf.to_string()));
+            if let Some(maxrate) = video.max_bitrate_bps {
+                let maxrate_text = maxrate.to_string();
+                let bufsize_text = maxrate.saturating_mul(2).to_string();
+                args.push(text("-maxrate"));
+                args.push(text(&maxrate_text));
+                args.push(text("-bufsize"));
+                args.push(text(&bufsize_text));
+            }
+            if plan.eight_bit {
+                args.extend(["-pix_fmt", "yuv420p"].iter().map(|value| text(value)));
+            }
+        }
+    }
+    if let Some(audio) = &plan.audio {
+        if audio.encoder == "copy" {
+            args.extend(["-c:a", "copy"].iter().map(|value| text(value)));
+        } else {
+            args.push(text("-c:a"));
+            args.push(text(&audio.encoder));
+            args.extend(
+                ["-b:a", TARGET_AUDIO_BITRATE]
+                    .iter()
+                    .map(|value| text(value)),
+            );
+        }
+    }
+    args.extend(
+        ["-movflags", "+faststart", "-f", "mp4"]
+            .iter()
+            .map(|value| text(value)),
+    );
+    args.push(output.as_os_str().to_owned());
+    args
+}
+
+/// Whether a `color_transfer`/`color_primaries` pair describes HDR.
+///
+/// `unknown`/`unspecified` transfer is treated as SDR (untagged): there is no
+/// reliable tone-map path without metadata.
+pub fn is_hdr_color(transfer: Option<&str>, primaries: Option<&str>) -> bool {
+    const HDR_TRANSFERS: &[&str] = &[
+        "smpte2084",
+        "arib-std-b67",
+        "smpte428",
+        "bt2020-10",
+        "bt2020-12",
+    ];
+    transfer
+        .is_some_and(|value| HDR_TRANSFERS.contains(&value.trim().to_ascii_lowercase().as_str()))
+        || primaries.is_some_and(|value| value.trim().eq_ignore_ascii_case("bt2020"))
+}
+
+/// Parse the `color_transfer=`/`color_primaries=` lines printed by the color
+/// probe and decide whether the source is HDR. Pure; unknown metadata is SDR.
+pub fn color_metadata_is_hdr(text: &str) -> bool {
+    let mut transfer = None;
+    let mut primaries = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("color_transfer=") {
+            transfer = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("color_primaries=") {
+            primaries = Some(value.trim().to_string());
+        }
+    }
+    is_hdr_color(transfer.as_deref(), primaries.as_deref())
+}
+
+impl MediaCapabilityProvider for MediaOps {
+    fn media_capabilities(&self) -> MediaBackendCapabilities {
+        MediaOps::capabilities(self)
+    }
+}
+
+#[cfg(test)]
+mod t08_tests {
+    use super::*;
+
+    fn fake_binary(dir: &Path, name: &str, windows_body: &str, unix_body: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            let path = dir.join(format!("{name}.cmd"));
+            std::fs::write(&path, windows_body).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            let _ = windows_body;
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = dir.join(name);
+            std::fs::write(&path, unix_body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    // --- T08 verified capabilities and target transcode ----------------------
+
+    const TEST_ENCODER_TABLE: &str = "\
+ V....D libx264              H.264 (codec h264)\n \
+ V....D libx265              HEVC (codec hevc)\n \
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n \
+ V....D h264_videotoolbox    VideoToolbox H.264 encoder\n \
+ A....D aac                  AAC (Advanced Audio Coding)\n \
+ A....D libmp3lame           libmp3lame MP3 (codec mp3)\n";
+
+    const TEST_FILTER_TABLE: &str = "\
+ TSC zscale              V->V       colorspace conversion\n \
+ .S. tonemap             V->V       tone mapping\n";
+
+    fn full_capabilities() -> MediaBackendCapabilities {
+        describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::parse(TEST_ENCODER_TABLE),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        )
+    }
+
+    fn spec(video: Option<&str>, audio: Option<&str>) -> TranscodeTargetSpec {
+        TranscodeTargetSpec {
+            container: Some("mp4".to_string()),
+            video_codec: video.map(str::to_string),
+            audio_codec: audio.map(str::to_string),
+            video_bitrate_bps: None,
+            max_width: None,
+            max_height: None,
+            max_bit_depth: None,
+            tone_map_sdr: false,
+        }
+    }
+
+    fn rejection_code(
+        capabilities: &MediaBackendCapabilities,
+        encoders: &EncoderSet,
+        target: &TranscodeTargetSpec,
+        source_is_hdr: bool,
+    ) -> &'static str {
+        plan_target_transcode(capabilities, encoders, target, source_is_hdr)
+            .expect_err("target must be rejected")
+            .code
+    }
+
+    fn target_args(plan: &TargetTranscodePlan, audio_stream: Option<usize>) -> Vec<String> {
+        build_target_transcode_args(
+            &MediaInput::path("in.mkv"),
+            Path::new("out.mp4"),
+            plan,
+            audio_stream,
+        )
+        .into_iter()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    #[test]
+    fn capabilities_report_only_verified_encoders_and_tools() {
+        let full = full_capabilities();
+        assert_eq!(full.ffmpeg_capability, FfmpegCapability::Full);
+        assert_eq!(full.probe, CapabilityState::Available);
+        assert_eq!(full.thumbnail, CapabilityState::Available);
+        assert_eq!(full.preview, CapabilityState::Available);
+        assert_eq!(full.remux, CapabilityState::Available);
+        assert_eq!(full.audio_encoders.state, CapabilityState::Available);
+        assert_eq!(full.audio_encoders.codecs, vec!["aac", "mp3"]);
+        assert_eq!(full.video_encoders.state, CapabilityState::Available);
+        assert_eq!(full.video_encoders.codecs, vec!["h264", "hevc"]);
+        assert_eq!(full.hls_packaging, CapabilityState::Available);
+        assert_eq!(full.tone_map_sdr, CapabilityState::Available);
+        assert_eq!(full.hardware_acceleration, CapabilityState::Available);
+        // The adapter drops subtitles and has no burn-in command: confirmed
+        // missing, never reported as supported.
+        assert_eq!(full.subtitle_burn_in, CapabilityState::Missing);
+
+        // A codec absent from a confirmed table is missing, not "maybe".
+        assert_eq!(
+            full.video_encoders.state_of("h264"),
+            CapabilityState::Available
+        );
+        assert_eq!(
+            full.video_encoders.state_of("avc"),
+            CapabilityState::Available
+        );
+        assert_eq!(
+            full.video_encoders.state_of("vp9"),
+            CapabilityState::Missing
+        );
+        assert_eq!(
+            full.audio_encoders.state_of("mp3"),
+            CapabilityState::Available
+        );
+        assert_eq!(
+            full.audio_encoders.state_of("opus"),
+            CapabilityState::Missing
+        );
+    }
+
+    #[test]
+    fn partial_encoder_table_reports_missing_h264_and_hls() {
+        let caps = describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::parse(" V....D libx265 HEVC\n A....D aac AAC\n A....D libmp3lame MP3\n"),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        assert_eq!(caps.video_encoders.codecs, vec!["hevc"]);
+        assert_eq!(
+            caps.video_encoders.state_of("h264"),
+            CapabilityState::Missing
+        );
+        assert_eq!(
+            caps.video_encoders.state_of("hevc"),
+            CapabilityState::Available
+        );
+        assert_eq!(caps.audio_encoders.codecs, vec!["aac", "mp3"]);
+        // HLS packaging hardcodes libx264 + aac: without libx264 it is missing.
+        assert_eq!(caps.hls_packaging, CapabilityState::Missing);
+        assert_eq!(caps.hardware_acceleration, CapabilityState::Missing);
+        // The basic ffmpeg-backed operations still work with the full pair.
+        assert_eq!(caps.remux, CapabilityState::Available);
+        assert_eq!(caps.tone_map_sdr, CapabilityState::Available);
+    }
+
+    #[test]
+    fn probe_only_and_missing_report_no_encoding() {
+        let probe_only = describe_capabilities(
+            FfmpegCapability::ProbeOnly,
+            &EncoderSet::parse(TEST_ENCODER_TABLE),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        assert_eq!(probe_only.probe, CapabilityState::Available);
+        for state in [
+            probe_only.thumbnail,
+            probe_only.preview,
+            probe_only.remux,
+            probe_only.hls_packaging,
+            probe_only.subtitle_burn_in,
+            probe_only.hardware_acceleration,
+            probe_only.tone_map_sdr,
+        ] {
+            assert_eq!(state, CapabilityState::Missing);
+        }
+        assert_eq!(probe_only.audio_encoders.state, CapabilityState::Missing);
+        assert!(probe_only.audio_encoders.codecs.is_empty());
+        assert_eq!(probe_only.video_encoders.state, CapabilityState::Missing);
+        assert!(probe_only.video_encoders.codecs.is_empty());
+
+        let missing = describe_capabilities(
+            FfmpegCapability::Missing,
+            &EncoderSet::parse(TEST_ENCODER_TABLE),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        assert_eq!(missing.probe, CapabilityState::Missing);
+        for state in [
+            missing.thumbnail,
+            missing.preview,
+            missing.remux,
+            missing.hls_packaging,
+            missing.subtitle_burn_in,
+            missing.hardware_acceleration,
+            missing.tone_map_sdr,
+        ] {
+            assert_eq!(state, CapabilityState::Missing);
+        }
+        assert_eq!(missing.audio_encoders.state, CapabilityState::Missing);
+        assert_eq!(missing.video_encoders.state, CapabilityState::Missing);
+    }
+
+    #[test]
+    fn unread_tables_are_unknown_and_a_read_empty_table_is_confirmed_empty() {
+        assert!(!EncoderSet::default().is_known());
+        assert!(EncoderSet::parse("").is_known());
+        assert!(!FilterSet::default().is_known());
+        assert!(FilterSet::parse("").is_known());
+
+        let unknown = describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::default(),
+            &FilterSet::default(),
+        );
+        assert_eq!(unknown.remux, CapabilityState::Available);
+        assert_eq!(unknown.audio_encoders.state, CapabilityState::Unknown);
+        assert_eq!(
+            unknown.audio_encoders.state_of("aac"),
+            CapabilityState::Unknown
+        );
+        assert_eq!(unknown.video_encoders.state, CapabilityState::Unknown);
+        assert_eq!(unknown.hls_packaging, CapabilityState::Unknown);
+        assert_eq!(unknown.hardware_acceleration, CapabilityState::Unknown);
+        assert_eq!(unknown.tone_map_sdr, CapabilityState::Unknown);
+        assert!(unknown.video_encoders.codecs.is_empty());
+
+        let empty = describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::parse(""),
+            &FilterSet::parse(""),
+        );
+        assert_eq!(empty.audio_encoders.state, CapabilityState::Available);
+        assert!(empty.audio_encoders.codecs.is_empty());
+        assert_eq!(
+            empty.audio_encoders.state_of("aac"),
+            CapabilityState::Missing
+        );
+        assert_eq!(empty.video_encoders.state, CapabilityState::Available);
+        assert_eq!(
+            empty.video_encoders.state_of("h264"),
+            CapabilityState::Missing
+        );
+        assert_eq!(empty.hls_packaging, CapabilityState::Missing);
+        assert_eq!(empty.tone_map_sdr, CapabilityState::Missing);
+    }
+
+    #[test]
+    fn tone_map_needs_both_zscale_and_tonemap_filters() {
+        let encoders = EncoderSet::parse(TEST_ENCODER_TABLE);
+        let no_filters = describe_capabilities(
+            FfmpegCapability::Full,
+            &encoders,
+            &FilterSet::parse(" TSC scale V->V scale\n"),
+        );
+        assert_eq!(no_filters.tone_map_sdr, CapabilityState::Missing);
+        let only_zscale = describe_capabilities(
+            FfmpegCapability::Full,
+            &encoders,
+            &FilterSet::parse(" TSC zscale V->V colorspace\n"),
+        );
+        assert_eq!(only_zscale.tone_map_sdr, CapabilityState::Missing);
+        let only_tonemap = describe_capabilities(
+            FfmpegCapability::Full,
+            &encoders,
+            &FilterSet::parse(" .S. tonemap V->V tonemap\n"),
+        );
+        assert_eq!(only_tonemap.tone_map_sdr, CapabilityState::Missing);
+        // An unread filter table leaves tone mapping unconfirmed; the encoder
+        // table that was read stays usable.
+        let unknown_filters =
+            describe_capabilities(FfmpegCapability::Full, &encoders, &FilterSet::default());
+        assert_eq!(unknown_filters.tone_map_sdr, CapabilityState::Unknown);
+        assert_eq!(
+            unknown_filters.video_encoders.state,
+            CapabilityState::Available
+        );
+    }
+
+    #[test]
+    fn fake_provider_covers_full_probe_only_missing_and_missing_encoders() {
+        let full = FakeCapabilityProvider::full();
+        let caps = full.media_capabilities();
+        assert_eq!(caps.ffmpeg_capability, FfmpegCapability::Full);
+        assert_eq!(caps.video_encoders.codecs, vec!["h264", "hevc"]);
+        assert_eq!(caps.audio_encoders.codecs, vec!["aac", "mp3"]);
+        assert_eq!(caps.hls_packaging, CapabilityState::Available);
+        assert_eq!(caps.tone_map_sdr, CapabilityState::Available);
+        assert_eq!(caps.hardware_acceleration, CapabilityState::Available);
+        assert_eq!(caps.subtitle_burn_in, CapabilityState::Missing);
+
+        let probe_only = FakeCapabilityProvider::probe_only();
+        assert_eq!(probe_only.capabilities().probe, CapabilityState::Available);
+        assert_eq!(probe_only.capabilities().remux, CapabilityState::Missing);
+        assert_eq!(
+            probe_only.capabilities().video_encoders.state,
+            CapabilityState::Missing
+        );
+
+        let missing = FakeCapabilityProvider::missing();
+        assert_eq!(missing.capabilities().probe, CapabilityState::Missing);
+        assert_eq!(
+            missing.capabilities().tone_map_sdr,
+            CapabilityState::Missing
+        );
+
+        let partial = FakeCapabilityProvider::with_encoder_table(
+            " V....D libx265 HEVC\n A....D aac AAC\n",
+            TEST_FILTER_TABLE,
+        );
+        assert_eq!(
+            partial.capabilities().video_encoders.state_of("h264"),
+            CapabilityState::Missing
+        );
+        assert_eq!(
+            partial.capabilities().audio_encoders.state_of("mp3"),
+            CapabilityState::Missing
+        );
+        assert_eq!(
+            partial.capabilities().hls_packaging,
+            CapabilityState::Missing
+        );
+
+        // The trait object works for injectable diagnostics.
+        let provider: &dyn MediaCapabilityProvider = &full;
+        assert_eq!(provider.media_capabilities(), *full.capabilities());
+    }
+
+    #[test]
+    fn target_encoder_resolution_uses_the_confirmed_table() {
+        let set = EncoderSet::parse(TEST_ENCODER_TABLE);
+        assert_eq!(encoder_for_video_codec("h264", &set), Some("libx264"));
+        assert_eq!(encoder_for_video_codec("hevc", &set), Some("libx265"));
+        assert_eq!(encoder_for_video_codec("libx265", &set), Some("libx265"));
+        assert_eq!(encoder_for_audio_codec("aac", &set), Some("aac"));
+        assert_eq!(encoder_for_audio_codec("mp3", &set), Some("libmp3lame"));
+        // A build with only libshine still encodes MP3, via the fallback name.
+        let shine = EncoderSet::parse(" A....D libshine MP3 (codec mp3)\n");
+        assert_eq!(encoder_for_audio_codec("mp3", &shine), Some("libshine"));
+        assert_eq!(encoder_for_audio_codec("aac", &shine), None);
+        assert_eq!(encoder_for_video_codec("vp9", &set), None);
+        assert_eq!(encoder_for_audio_codec("opus", &set), None);
+
+        assert_eq!(normalize_target_codec("AVC"), "h264");
+        assert_eq!(normalize_target_codec("h.265"), "hevc");
+        assert_eq!(normalize_target_codec("libmp3lame"), "mp3");
+        assert_eq!(normalize_target_codec("copy"), "copy");
+    }
+
+    #[test]
+    fn plan_target_transcode_accepts_the_supported_matrix() {
+        let caps = full_capabilities();
+        let encoders = EncoderSet::parse(TEST_ENCODER_TABLE);
+
+        // MP4 / H.264 / AAC, no constraints.
+        let plan = plan_target_transcode(&caps, &encoders, &spec(Some("h264"), Some("aac")), false)
+            .unwrap();
+        let video = plan.video.as_ref().unwrap();
+        assert_eq!(video.codec, "h264");
+        assert_eq!(video.encoder, "libx264");
+        assert_eq!(video.max_bitrate_bps, None);
+        assert_eq!(plan.audio.as_ref().unwrap().encoder, "aac");
+        assert!(!plan.tone_map);
+        assert!(!plan.eight_bit);
+
+        // Constraints + tone-map SDR: caps rounded down to even, tone-map only
+        // applied to an HDR source, 8-bit output either way.
+        let mut constrained = spec(Some("h264"), Some("aac"));
+        constrained.video_bitrate_bps = Some(1_400_000);
+        constrained.max_width = Some(1281);
+        constrained.max_height = Some(720);
+        constrained.max_bit_depth = Some(8);
+        constrained.tone_map_sdr = true;
+        let sdr = plan_target_transcode(&caps, &encoders, &constrained, false).unwrap();
+        let video = sdr.video.as_ref().unwrap();
+        assert_eq!(video.max_bitrate_bps, Some(1_400_000));
+        assert_eq!(video.max_width, Some(1280));
+        assert_eq!(video.max_height, Some(720));
+        assert!(!sdr.tone_map, "an SDR source needs no tone-map chain");
+        assert!(sdr.eight_bit);
+        let hdr = plan_target_transcode(&caps, &encoders, &constrained, true).unwrap();
+        assert!(hdr.tone_map);
+        assert!(hdr.eight_bit);
+
+        // HEVC target.
+        let plan = plan_target_transcode(&caps, &encoders, &spec(Some("hevc"), Some("aac")), false)
+            .unwrap();
+        assert_eq!(plan.video.as_ref().unwrap().encoder, "libx265");
+
+        // Audio-only target (video_codec = None): copy video is not involved.
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(None, Some("mp3")), false).unwrap();
+        assert!(plan.video.is_none());
+        assert_eq!(plan.audio.as_ref().unwrap().codec, "mp3");
+        assert_eq!(plan.audio.as_ref().unwrap().encoder, "libmp3lame");
+
+        // Video-only target: no audio stream in the output.
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(Some("copy"), None), false).unwrap();
+        assert_eq!(plan.video.as_ref().unwrap().encoder, "copy");
+        assert!(plan.audio.is_none());
+
+        // Remux (copy/copy) and audio-transcode-only (copy + aac).
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(Some("copy"), Some("copy")), false)
+                .unwrap();
+        assert_eq!(plan.audio.as_ref().unwrap().encoder, "copy");
+        let plan = plan_target_transcode(&caps, &encoders, &spec(Some("copy"), Some("aac")), false)
+            .unwrap();
+        assert_eq!(plan.video.as_ref().unwrap().encoder, "copy");
+        assert_eq!(plan.audio.as_ref().unwrap().encoder, "aac");
+
+        // Audio-only copy is still a container write, backed by ffmpeg.
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(None, Some("copy")), false).unwrap();
+        assert!(plan.video.is_none());
+        assert_eq!(plan.audio.as_ref().unwrap().encoder, "copy");
+    }
+
+    #[test]
+    fn plan_target_transcode_rejects_unsupported_targets_and_missing_encoders() {
+        let caps = full_capabilities();
+        let encoders = EncoderSet::parse(TEST_ENCODER_TABLE);
+
+        // Container: only MP4; HLS belongs to the hls_package job.
+        for container in [Some("hls"), Some("mkv"), Some("webm"), None] {
+            let mut target = spec(Some("h264"), Some("aac"));
+            target.container = container.map(str::to_string);
+            assert_eq!(
+                rejection_code(&caps, &encoders, &target, false),
+                "target-container-unsupported"
+            );
+        }
+
+        // Empty target and empty codec strings.
+        assert_eq!(
+            rejection_code(&caps, &encoders, &spec(None, None), false),
+            "empty-target"
+        );
+
+        // Copy cannot carry re-encode constraints.
+        let mut copy_constrained = spec(Some("copy"), Some("aac"));
+        copy_constrained.video_bitrate_bps = Some(1_000_000);
+        assert_eq!(
+            rejection_code(&caps, &encoders, &copy_constrained, false),
+            "constraints-require-reencode"
+        );
+        let mut copy_tone_map = spec(Some("copy"), Some("copy"));
+        copy_tone_map.tone_map_sdr = true;
+        assert_eq!(
+            rejection_code(&caps, &encoders, &copy_tone_map, true),
+            "constraints-require-reencode"
+        );
+
+        // Audio-only targets cannot carry video constraints.
+        let mut audio_only_constrained = spec(None, Some("aac"));
+        audio_only_constrained.max_width = Some(640);
+        assert_eq!(
+            rejection_code(&caps, &encoders, &audio_only_constrained, false),
+            "constraints-require-video"
+        );
+        let mut audio_only_tone_map = spec(None, Some("aac"));
+        audio_only_tone_map.tone_map_sdr = true;
+        assert_eq!(
+            rejection_code(&caps, &encoders, &audio_only_tone_map, false),
+            "constraints-require-video"
+        );
+
+        // Unsupported target codecs are rejected, never mapped to something
+        // else or silently dropped.
+        assert_eq!(
+            rejection_code(&caps, &encoders, &spec(Some("vp9"), Some("aac")), false),
+            "unsupported-video-target"
+        );
+        assert_eq!(
+            rejection_code(&caps, &encoders, &spec(Some("h264"), Some("opus")), false),
+            "unsupported-audio-target"
+        );
+
+        // Invalid limits.
+        let mut zero_bitrate = spec(Some("h264"), Some("aac"));
+        zero_bitrate.video_bitrate_bps = Some(0);
+        assert_eq!(
+            rejection_code(&caps, &encoders, &zero_bitrate, false),
+            "invalid-target"
+        );
+        let mut one_pixel = spec(Some("h264"), Some("aac"));
+        one_pixel.max_width = Some(1);
+        assert_eq!(
+            rejection_code(&caps, &encoders, &one_pixel, false),
+            "invalid-target"
+        );
+        let mut shallow = spec(Some("hevc"), Some("aac"));
+        shallow.max_bit_depth = Some(7);
+        assert_eq!(
+            rejection_code(&caps, &encoders, &shallow, false),
+            "invalid-target"
+        );
+
+        // Missing encoder (libx264 absent): rejected with the concrete reason,
+        // even though HEVC and AAC are present.
+        let partial = describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::parse(" V....D libx265 HEVC\n A....D aac AAC\n"),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        let partial_encoders = EncoderSet::parse(" V....D libx265 HEVC\n A....D aac AAC\n");
+        assert_eq!(
+            rejection_code(
+                &partial,
+                &partial_encoders,
+                &spec(Some("h264"), Some("aac")),
+                false
+            ),
+            "video-encoder-missing"
+        );
+        assert_eq!(
+            rejection_code(
+                &partial,
+                &partial_encoders,
+                &spec(Some("hevc"), Some("mp3")),
+                false
+            ),
+            "audio-encoder-missing"
+        );
+        // The same partial install can still run HEVC + AAC.
+        assert!(plan_target_transcode(
+            &partial,
+            &partial_encoders,
+            &spec(Some("hevc"), Some("aac")),
+            false
+        )
+        .is_ok());
+
+        // Unread encoder table: unconfirmed encoders reject as unknown.
+        let unknown = describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::default(),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        assert_eq!(
+            rejection_code(
+                &unknown,
+                &EncoderSet::default(),
+                &spec(Some("h264"), Some("aac")),
+                false
+            ),
+            "video-encoder-unknown"
+        );
+        assert_eq!(
+            rejection_code(
+                &unknown,
+                &EncoderSet::default(),
+                &spec(None, Some("aac")),
+                false
+            ),
+            "audio-encoder-unknown"
+        );
+        // A copy-only target needs no encoder name, but the unread table still
+        // does not make an encode available.
+        assert!(plan_target_transcode(
+            &unknown,
+            &EncoderSet::default(),
+            &spec(Some("copy"), Some("copy")),
+            false
+        )
+        .is_ok());
+
+        // Tone-map filters missing / unread.
+        let no_filters = describe_capabilities(
+            FfmpegCapability::Full,
+            &EncoderSet::parse(TEST_ENCODER_TABLE),
+            &FilterSet::parse(" TSC scale V->V scale\n"),
+        );
+        let mut tone_map = spec(Some("h264"), Some("aac"));
+        tone_map.tone_map_sdr = true;
+        assert_eq!(
+            rejection_code(&no_filters, &encoders, &tone_map, true),
+            "tone-map-unavailable"
+        );
+        let unknown_filters =
+            describe_capabilities(FfmpegCapability::Full, &encoders, &FilterSet::default());
+        assert_eq!(
+            rejection_code(&unknown_filters, &encoders, &tone_map, true),
+            "tone-map-unknown"
+        );
+
+        // Old pair capability stays authoritative.
+        let probe_only = describe_capabilities(
+            FfmpegCapability::ProbeOnly,
+            &EncoderSet::parse(TEST_ENCODER_TABLE),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        assert_eq!(
+            rejection_code(
+                &probe_only,
+                &encoders,
+                &spec(Some("h264"), Some("aac")),
+                false
+            ),
+            "backend-missing"
+        );
+        let missing = describe_capabilities(
+            FfmpegCapability::Missing,
+            &EncoderSet::parse(TEST_ENCODER_TABLE),
+            &FilterSet::parse(TEST_FILTER_TABLE),
+        );
+        assert_eq!(
+            rejection_code(
+                &missing,
+                &encoders,
+                &spec(Some("copy"), Some("copy")),
+                false
+            ),
+            "backend-missing"
+        );
+        let mut unknown_remux = caps.clone();
+        unknown_remux.remux = CapabilityState::Unknown;
+        assert_eq!(
+            rejection_code(
+                &unknown_remux,
+                &encoders,
+                &spec(Some("copy"), Some("copy")),
+                false
+            ),
+            "backend-unknown"
+        );
+    }
+
+    #[test]
+    fn target_transcode_args_cover_every_supported_cell() {
+        let caps = full_capabilities();
+        let encoders = EncoderSet::parse(TEST_ENCODER_TABLE);
+
+        // Default H.264/AAC target: exact argument snapshot.
+        let plan = plan_target_transcode(&caps, &encoders, &spec(Some("h264"), Some("aac")), false)
+            .unwrap();
+        let expected = [
+            "-y",
+            "-v",
+            "error",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+            "-i",
+            "in.mkv",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-sn",
+            "-dn",
+            "-map_chapters",
+            "-1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            "out.mp4",
+        ];
+        assert_eq!(target_args(&plan, None), expected);
+
+        // HEVC target.
+        let plan = plan_target_transcode(&caps, &encoders, &spec(Some("hevc"), Some("aac")), false)
+            .unwrap();
+        let args = target_args(&plan, None);
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx265"]));
+        assert!(args.windows(2).any(|pair| pair == ["-crf", "26"]));
+        assert!(!args.contains(&"libx264".to_string()));
+
+        // Constraints + HDR tone-map: filter chain precedes the scale filter so
+        // scaling runs on the SDR 8-bit frames; bitrate ceiling is maxrate and
+        // bufsize is twice it; output is 8-bit yuv420p.
+        let mut constrained = spec(Some("h264"), Some("aac"));
+        constrained.video_bitrate_bps = Some(1_400_000);
+        constrained.max_width = Some(1280);
+        constrained.max_height = Some(720);
+        constrained.max_bit_depth = Some(8);
+        constrained.tone_map_sdr = true;
+        let plan = plan_target_transcode(&caps, &encoders, &constrained, true).unwrap();
+        let args = target_args(&plan, None);
+        let vf_index = args.iter().position(|arg| arg == "-vf").unwrap();
+        assert_eq!(
+            args[vf_index + 1],
+            format!(
+                "{TONE_MAP_SDR_FILTER},scale=w='min(iw,1280)':h='min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            )
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-maxrate", "1400000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-bufsize", "2800000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+
+        // Tone-map on an SDR/untagged source: 8-bit output, no filter chain
+        // (the constrained target also has resolution caps; test a tone-map
+        // target without them so the only possible filter would be the chain).
+        let mut tone_only = spec(Some("h264"), Some("aac"));
+        tone_only.tone_map_sdr = true;
+        let plan = plan_target_transcode(&caps, &encoders, &tone_only, false).unwrap();
+        let args = target_args(&plan, None);
+        assert!(!args.contains(&"-vf".to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+
+        // A bit-depth cap alone forces 8-bit output without a filter.
+        let mut depth_only = spec(Some("hevc"), Some("aac"));
+        depth_only.max_bit_depth = Some(10);
+        let plan = plan_target_transcode(&caps, &encoders, &depth_only, false).unwrap();
+        let args = target_args(&plan, None);
+        assert!(!args.contains(&"-vf".to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+
+        // Resolution caps: a single dimension keeps aspect via -2; both use
+        // force_original_aspect_ratio=decrease and never upscale.
+        let mut width_only = spec(Some("h264"), Some("aac"));
+        width_only.max_width = Some(640);
+        let plan = plan_target_transcode(&caps, &encoders, &width_only, false).unwrap();
+        let args = target_args(&plan, None);
+        let vf_index = args.iter().position(|arg| arg == "-vf").unwrap();
+        assert_eq!(args[vf_index + 1], "scale=w='min(iw,640)':h=-2");
+        let mut height_only = spec(Some("h264"), Some("aac"));
+        height_only.max_height = Some(360);
+        let plan = plan_target_transcode(&caps, &encoders, &height_only, false).unwrap();
+        let args = target_args(&plan, None);
+        let vf_index = args.iter().position(|arg| arg == "-vf").unwrap();
+        assert_eq!(args[vf_index + 1], "scale=w=-2:h='min(ih,360)'");
+
+        // Audio-only target: audio map only, no video map or video codec.
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(None, Some("mp3")), false).unwrap();
+        let args = target_args(&plan, None);
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:a:0?"]));
+        assert!(!args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
+        assert!(!args.contains(&"-c:v".to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "libmp3lame"]));
+        assert!(args.windows(2).any(|pair| pair == ["-b:a", "160k"]));
+        assert!(args.windows(2).any(|pair| pair == ["-f", "mp4"]));
+
+        // Audio-only copy: no encoder flags at all.
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(None, Some("copy")), false).unwrap();
+        let args = target_args(&plan, None);
+        assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        assert!(!args.contains(&"-b:a".to_string()));
+
+        // Video-only copy: video map only, no audio map or audio codec.
+        let plan =
+            plan_target_transcode(&caps, &encoders, &spec(Some("copy"), None), false).unwrap();
+        let args = target_args(&plan, None);
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
+        assert!(!args.iter().any(|arg| arg.starts_with("0:a:")));
+        assert!(!args.contains(&"-c:a".to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
+        assert!(!args.contains(&"-crf".to_string()));
+        assert!(!args.contains(&"-preset".to_string()));
+        assert!(!args.contains(&"-pix_fmt".to_string()));
+        assert!(!args.contains(&"-vf".to_string()));
+
+        // Selected audio stream is mapped; default stays the optional first track.
+        let plan = plan_target_transcode(&caps, &encoders, &spec(Some("copy"), Some("aac")), false)
+            .unwrap();
+        let selected = target_args(&plan, Some(3));
+        assert!(selected.windows(2).any(|pair| pair == ["-map", "0:3?"]));
+        assert!(!selected.iter().any(|arg| arg == "0:a:0?"));
+        let default = target_args(&plan, None);
+        assert!(default.windows(2).any(|pair| pair == ["-map", "0:a:0?"]));
+    }
+
+    #[test]
+    fn color_metadata_detection_treats_untagged_sdr_as_sdr() {
+        assert!(is_hdr_color(Some("smpte2084"), Some("bt2020")));
+        assert!(is_hdr_color(Some("arib-std-b67"), None));
+        assert!(is_hdr_color(None, Some("bt2020")));
+        assert!(is_hdr_color(Some("bt2020-10"), Some("bt709")));
+        assert!(!is_hdr_color(Some("bt709"), Some("bt709")));
+        assert!(!is_hdr_color(Some("unknown"), Some("unknown")));
+        assert!(!is_hdr_color(None, None));
+        assert!(color_metadata_is_hdr(
+            "color_transfer=smpte2084\ncolor_primaries=bt2020\n"
+        ));
+        assert!(color_metadata_is_hdr("color_transfer=arib-std-b67\n"));
+        assert!(!color_metadata_is_hdr(
+            "color_transfer=unknown\ncolor_primaries=unknown\n"
+        ));
+        assert!(!color_metadata_is_hdr(""));
+    }
+
+    #[test]
+    fn media_ops_capabilities_use_probed_binary_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        // `ffmpeg -hide_banner -encoders` / `-filters`: the table switch is the
+        // second argument (after `-hide_banner`).
+        let ffmpeg = fake_binary(
+            dir.path(),
+            "cap_ffmpeg",
+            "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\nif \"%~2\"==\"-encoders\" goto enc\r\nif \"%~2\"==\"-filters\" goto filt\r\nexit /b 1\r\n:enc\r\necho  V....D libx264 H.264\r\necho  A....D aac AAC\r\nexit /b 0\r\n:filt\r\necho  TSC zscale colorspace\r\necho  .S. tonemap dynamic-range\r\nexit /b 0\r\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\nif [ \"$2\" = \"-encoders\" ]; then printf ' V....D libx264 H.264\\n A....D aac AAC\\n'; exit 0; fi\nif [ \"$2\" = \"-filters\" ]; then printf ' TSC zscale V->V\\n .S. tonemap V->V\\n'; exit 0; fi\nexit 1\n",
+        );
+        let ffprobe = fake_binary(
+            dir.path(),
+            "cap_ffprobe",
+            "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\nexit /b 1\r\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\nexit 1\n",
+        );
+        let ops = MediaOps::new(
+            ffmpeg.clone(),
+            ffprobe.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let caps = ops.capabilities();
+        assert_eq!(caps.ffmpeg_capability, FfmpegCapability::Full);
+        assert_eq!(caps.probe, CapabilityState::Available);
+        assert_eq!(caps.remux, CapabilityState::Available);
+        assert_eq!(caps.video_encoders.codecs, vec!["h264"]);
+        assert_eq!(caps.audio_encoders.codecs, vec!["aac"]);
+        assert_eq!(caps.hls_packaging, CapabilityState::Available);
+        assert_eq!(caps.tone_map_sdr, CapabilityState::Available);
+        assert_eq!(caps.hardware_acceleration, CapabilityState::Missing);
+        assert_eq!(caps.subtitle_burn_in, CapabilityState::Missing);
+        let provider: &dyn MediaCapabilityProvider = &ops;
+        assert_eq!(provider.media_capabilities(), caps);
+
+        // An ffmpeg whose `-encoders` run fails leaves encoders unconfirmed
+        // (Unknown), never "no encoders" and never supported.
+        let broken_ffmpeg = fake_binary(
+            dir.path(),
+            "cap_ffmpeg_noenc",
+            "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\nif \"%~2\"==\"-filters\" goto filt\r\nexit /b 1\r\n:filt\r\necho  TSC zscale colorspace\r\nexit /b 0\r\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\nif [ \"$2\" = \"-filters\" ]; then printf ' TSC zscale V->V\\n'; exit 0; fi\nexit 1\n",
+        );
+        let ops = MediaOps::new(
+            broken_ffmpeg,
+            ffprobe,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let caps = ops.capabilities();
+        assert_eq!(caps.ffmpeg_capability, FfmpegCapability::Full);
+        assert_eq!(caps.video_encoders.state, CapabilityState::Unknown);
+        assert!(caps.video_encoders.codecs.is_empty());
+        assert_eq!(caps.audio_encoders.state, CapabilityState::Unknown);
+        assert_eq!(caps.hls_packaging, CapabilityState::Unknown);
+        assert_eq!(caps.hardware_acceleration, CapabilityState::Unknown);
+        // The filter table was read independently: tone-map still needs both
+        // zscale and tonemap, and tonemap is absent here.
+        assert_eq!(caps.tone_map_sdr, CapabilityState::Missing);
     }
 }

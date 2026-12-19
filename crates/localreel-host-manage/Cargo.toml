@@ -1,0 +1,28 @@
+[package]
+name = "localreel-host-manage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DB-free LocalReel host management library, CLI and T18/18a persistence harness"
+publish = false
+
+[dependencies]
+localreel-kernel = { path = "../localreel-kernel" }
+localreel-plugin = { path = "../localreel-plugin" }
+localreel-db = { path = "../localreel-db" }
+localreel-jobs = { path = "../localreel-jobs" }
+localreel-storage-local = { path = "../localreel-storage-local" }
+localreel-media = { path = "../localreel-media" }
+localreel-media-processing = { path = "../localreel-media-processing" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -6,17 +6,25 @@ use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
 use localreel_kernel::jobs::{JobContext, JobHandler, JobOutcome, JobRegistry};
 use localreel_kernel::media_ops::{
-    HlsRequest, HwAccel, MediaInput, MediaOps, TranscodeOptions, TranscodeRequest,
+    HlsRequest, HwAccel, MediaInput, MediaOps, ProbeFailureKind, TranscodeOptions, TranscodePreset,
+    TranscodeRequest,
 };
 use localreel_kernel::storage::MediaUri;
 use serde::{Deserialize, Serialize};
 
 use crate::backup::{read_backup_with_limit, Backup, MAX_BACKUP_RESTORE_BYTES};
-use crate::playback::{preset_by_name, transcode_variant_key, DEFAULT_TRANSCODE_PRESET};
+use crate::derived::MediaDerivedState;
+use crate::playback::{
+    preset_by_name, transcode_variant_key, PlaybackTarget, DEFAULT_TRANSCODE_PRESET,
+};
+use crate::processing_slot::{MediaExecutionProvider, MediaProcessingSlot};
 use crate::restore::restore_backup;
-use crate::scan::discover_source_with_storage;
 use crate::service::MediaService;
 use crate::storage::StorageRegistry;
+use localreel_media_contract::v1::MEDIA_SCANNER_UNAVAILABLE;
+use localreel_media_library::{LibraryForScanner, MediaLibrary};
+use localreel_media_processing::ProcessingOperation;
+use localreel_media_scanner::{MediaScanner, Scanner};
 
 /// Job priority for thumbnails. Higher than the queue default (0) so short,
 /// user-visible thumbnail work overtakes a bulk probe backlog instead of
@@ -55,6 +63,14 @@ struct Shared {
     poster_dir: PathBuf,
     /// A media item is re-matched at most once per this window.
     metadata_max_age_secs: i64,
+    /// Optional scanner provider. `None` models a stopped/removed scanner
+    /// component (18b stop-scanning path); the default is the local candidate.
+    scanner: Option<Arc<dyn Scanner>>,
+    /// Single live processing-provider slot shared with the API/AppState. The
+    /// handlers acquire both capability authorization and the executing
+    /// adapter from one snapshot; disabling the provider refuses work before
+    /// any output is touched.
+    processing: Arc<MediaProcessingSlot>,
 }
 
 impl MediaJobs {
@@ -82,10 +98,13 @@ impl MediaJobs {
         storage: Arc<StorageRegistry>,
     ) -> Self {
         let data_dir = thumbnail_dir.parent().map(|parent| parent.to_path_buf());
+        let library = MediaLibrary::new(db.clone()).with_derived_state(Arc::new(MediaDerivedState));
+        let library: Arc<dyn LibraryForScanner> = Arc::new(library);
+        let scanner: Arc<dyn Scanner> = Arc::new(MediaScanner::new(db.clone(), library));
         Self {
             shared: Arc::new(Shared {
                 db,
-                media_ops,
+                media_ops: media_ops.clone(),
                 hls_dir: data_dir
                     .as_ref()
                     .map(|parent| parent.join("hls"))
@@ -106,6 +125,8 @@ impl MediaJobs {
                     .map(|parent| parent.join("cache").join("posters"))
                     .unwrap_or_else(|| PathBuf::from("posters")),
                 metadata_max_age_secs: 7 * 24 * 60 * 60,
+                scanner: Some(scanner),
+                processing: Arc::new(MediaProcessingSlot::ffmpeg(media_ops.clone())),
             }),
         }
     }
@@ -156,6 +177,25 @@ impl MediaJobs {
         })
     }
 
+    /// Replace the scan provider for this assembly.
+    ///
+    /// `Some(scanner)` swaps in another `media.scanner` provider (candidate,
+    /// test double, ...); `None` models the stopped/removed scanner component:
+    /// `scan_source` then returns the structured job failure
+    /// `media_scanner_unavailable` **after** the legacy source checks, without
+    /// writing media, scan history or probe jobs. This is the 18b D4 seam; HTTP
+    /// 503 and watch gating stay T19/20 and 18c.
+    pub fn with_scanner(self, scanner: Option<Arc<dyn Scanner>>) -> Self {
+        self.reshape(|shared| shared.scanner = scanner)
+    }
+
+    /// Install the production processing provider slot. The same slot must be
+    /// supplied to `AppState` so route negotiation and job execution observe
+    /// the same selected provider (and runtime disable/replace).
+    pub fn with_processing_slot(self, slot: Arc<MediaProcessingSlot>) -> Self {
+        self.reshape(|shared| shared.processing = slot)
+    }
+
     pub fn register(&self, registry: &mut JobRegistry) {
         registry.register(ScanSourceHandler(self.shared.clone()));
         registry.register(ProbeMediaHandler(self.shared.clone()));
@@ -167,6 +207,44 @@ impl MediaJobs {
         registry.register(CacheGcHandler(self.shared.clone()));
         registry.register(RestoreBackupHandler(self.shared.clone()));
         registry.register(RestoreBackupFileHandler(self.shared.clone()));
+    }
+}
+
+/// Authorize one processing operation and take the executing adapter from the
+/// same provider snapshot. Missing/disabled providers return a structured,
+/// non-retrying job outcome before any input/output work happens.
+fn acquire_processing(
+    shared: &Shared,
+    operation: ProcessingOperation,
+) -> std::result::Result<Arc<dyn MediaExecutionProvider>, Box<JobOutcome>> {
+    match shared.processing.acquire(operation) {
+        Ok(provider) => Ok(provider),
+        Err(error) => Err(Box::new(JobOutcome {
+            result: serde_json::json!({
+                "status": "failed",
+                "code": error.code,
+                "operation": operation.as_str(),
+                "message": error.message,
+            }),
+        })),
+    }
+}
+
+fn preset_operation(preset: &TranscodePreset) -> ProcessingOperation {
+    match (preset.video_codec.as_str(), preset.audio_codec.as_str()) {
+        ("copy", "copy") => ProcessingOperation::Remux,
+        ("copy", _) => ProcessingOperation::AudioTranscode,
+        _ => ProcessingOperation::VideoTranscode,
+    }
+}
+
+fn target_operation(target: &PlaybackTarget) -> ProcessingOperation {
+    let video_copy = target.video_codec.as_deref().unwrap_or("copy") == "copy";
+    let audio_copy = target.audio_codec.as_deref().unwrap_or("copy") == "copy";
+    match (video_copy, audio_copy) {
+        (true, true) => ProcessingOperation::Remux,
+        (true, false) => ProcessingOperation::AudioTranscode,
+        _ => ProcessingOperation::VideoTranscode,
     }
 }
 
@@ -220,29 +298,45 @@ impl JobHandler for ScanSourceHandler {
                 source.id
             )));
         }
+        let Some(scanner) = self.0.scanner.clone() else {
+            // D4: the scanner component is not part of this assembly. The old
+            // source checks above still apply; nothing is written and no probe
+            // job is enqueued. The API/server response shape is unchanged (the
+            // job completes with a structured failure result).
+            return JobOutcome::json(serde_json::json!({
+                "status": "failed",
+                "code": MEDIA_SCANNER_UNAVAILABLE,
+                "message": "the media scanner component is unavailable",
+                "source_id": source.id,
+            }));
+        };
 
         context.report_progress(0.05, Some("discovering"));
         let provider = service.storage_for(&source)?;
-        let discovery = discover_source_with_storage(
-            &self.0.db,
-            &source,
-            provider.as_ref(),
-            &context.cancel_flag(),
-        )?;
+        let discovery = scanner.scan_source(&source, provider.as_ref(), &context.cancel_flag())?;
         if discovery.status == "canceled" {
             return JobOutcome::json(discovery);
         }
         context.report_progress(0.6, Some("enqueueing metadata jobs"));
 
-        for media_id in service.probe_candidate_ids(source.id)? {
-            let payload = serde_json::json!({ "media_id": media_id }).to_string();
-            if let Err(error) = context.queue().enqueue(
-                "probe_media",
-                &payload,
-                Some(&format!("probe:{media_id}")),
-                3,
-            ) {
-                tracing::warn!(media_id, "failed to enqueue probe job: {error}");
+        // When no processing provider can probe, discovery still records the
+        // files but no probe tasks are dispatched (no doomed job fan-out).
+        if self
+            .0
+            .processing
+            .require(ProcessingOperation::Probe)
+            .is_ok()
+        {
+            for media_id in service.probe_candidate_ids(source.id)? {
+                let payload = serde_json::json!({ "media_id": media_id }).to_string();
+                if let Err(error) = context.queue().enqueue(
+                    "probe_media",
+                    &payload,
+                    Some(&format!("probe:{media_id}")),
+                    3,
+                ) {
+                    tracing::warn!(media_id, "failed to enqueue probe job: {error}");
+                }
             }
         }
 
@@ -280,6 +374,17 @@ fn derived_job_key(kind: &str, media: &crate::model::Media) -> String {
 
 struct ProbeMediaHandler(Arc<Shared>);
 
+/// Structured outcome for a probe that could not produce metadata. It records
+/// why without changing the stored availability of the source file.
+#[derive(Debug, Serialize)]
+struct ProbeFailureOutcome<'a> {
+    status: &'static str,
+    media_id: i64,
+    failure: &'a localreel_kernel::media_ops::ProbeFailure,
+    file_size: i64,
+    modified_at: i64,
+}
+
 impl JobHandler for ProbeMediaHandler {
     fn kind(&self) -> &'static str {
         "probe_media"
@@ -291,6 +396,10 @@ impl JobHandler for ProbeMediaHandler {
         let media = service
             .get_media(payload.media_id)?
             .ok_or_else(|| KernelError::NotFound(format!("media {}", payload.media_id)))?;
+        let provider = match acquire_processing(&self.0, ProcessingOperation::Probe) {
+            Ok(provider) => provider,
+            Err(outcome) => return Ok(*outcome),
+        };
 
         let input = media_input(&media, self.0.stream_base.as_deref())?;
         if let MediaInput::Path(path) = &input {
@@ -303,21 +412,25 @@ impl JobHandler for ProbeMediaHandler {
         }
 
         context.report_progress(0.1, Some("ffprobe"));
-        let probe = match self.0.media_ops.probe(&input, &context.cancel_flag()) {
+        let probe = match provider.probe_classified(&input, &context.cancel_flag()) {
             Ok(probe) => probe,
-            Err(error) => {
-                // A file that ffprobe cannot read is not a movie. Leaving the
-                // row alone put an item with no duration and no thumbnail in the
-                // library, which then failed to play with nothing to explain it.
-                // A cancelled probe proves nothing about the file, so it is not
-                // marked.
-                if !context
-                    .cancel_flag()
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    service.mark_unreadable(media.id)?;
+            Err(failure) => {
+                // A probe says nothing authoritative about whether a file
+                // still exists. Complete scans own `missing_at`; probe errors
+                // only report why metadata is unavailable.
+                if context.is_cancelled() || failure.kind == ProbeFailureKind::Canceled {
+                    return Err(failure.into_kernel_error());
                 }
-                return Err(error);
+                if failure.kind.retryable() {
+                    return Err(failure.into_kernel_error());
+                }
+                return JobOutcome::json(ProbeFailureOutcome {
+                    status: "failed",
+                    media_id: media.id,
+                    failure: &failure,
+                    file_size: media.file_size,
+                    modified_at: media.modified_at,
+                });
             }
         };
         if !service.apply_probe_for_media(&media, &probe)? {
@@ -332,7 +445,13 @@ impl JobHandler for ProbeMediaHandler {
         }
         context.report_progress(0.9, Some("metadata updated"));
 
-        if media.thumbnail_path.is_none() {
+        if media.thumbnail_path.is_none()
+            && self
+                .0
+                .processing
+                .require(ProcessingOperation::Thumbnail)
+                .is_ok()
+        {
             let payload = serde_json::json!({ "media_id": media.id }).to_string();
             // Thumbnails are short and user-visible, while a fresh scan can
             // leave tens of thousands of probes queued; a higher priority keeps
@@ -354,6 +473,11 @@ impl JobHandler for ProbeMediaHandler {
         // Long videos get a progress-bar preview; short ones gain nothing from
         // one and the render still costs a process launch.
         if self.0.preview_sprites
+            && self
+                .0
+                .processing
+                .require(ProcessingOperation::Preview)
+                .is_ok()
             && probe
                 .duration
                 .is_some_and(|duration| duration >= self.0.preview_min_secs)
@@ -415,6 +539,10 @@ impl JobHandler for ThumbnailHandler {
         let media = service
             .get_media(payload.media_id)?
             .ok_or_else(|| KernelError::NotFound(format!("media {}", payload.media_id)))?;
+        let provider = match acquire_processing(&self.0, ProcessingOperation::Thumbnail) {
+            Ok(provider) => provider,
+            Err(outcome) => return Ok(*outcome),
+        };
 
         let input = media_input(&media, self.0.stream_base.as_deref())?;
         if let MediaInput::Path(path) = &input {
@@ -431,6 +559,9 @@ impl JobHandler for ThumbnailHandler {
             media.uid, media.file_size, media.modified_at
         );
         let output = self.0.thumbnail_dir.join(&filename);
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let seek = media
             .duration
             .filter(|duration| duration.is_finite() && *duration > 0.0)
@@ -438,9 +569,7 @@ impl JobHandler for ThumbnailHandler {
             .unwrap_or(0.0);
 
         context.report_progress(0.1, Some("ffmpeg thumbnail"));
-        self.0
-            .media_ops
-            .thumbnail(&input, &output, seek, 480, &context.cancel_flag())?;
+        provider.thumbnail(&input, &output, seek, 480, &context.cancel_flag())?;
 
         let size = std::fs::metadata(&output)
             .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
@@ -481,6 +610,10 @@ impl JobHandler for PreviewSpriteHandler {
         if duration < self.0.preview_min_secs {
             return JobOutcome::json(serde_json::json!({ "skipped": "too short" }));
         }
+        let provider = match acquire_processing(&self.0, ProcessingOperation::Preview) {
+            Ok(provider) => provider,
+            Err(outcome) => return Ok(*outcome),
+        };
 
         let filename = format!(
             "{}_{}_{}.jpg",
@@ -489,6 +622,9 @@ impl JobHandler for PreviewSpriteHandler {
             media.modified_at
         );
         let output = self.0.preview_dir.join(&filename);
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         if output.is_file() {
             let size = std::fs::metadata(&output)
                 .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
@@ -512,9 +648,7 @@ impl JobHandler for PreviewSpriteHandler {
 
         let interval = localreel_kernel::media_ops::preview_interval(Some(duration));
         context.report_progress(0.1, Some("rendering preview sprites"));
-        self.0
-            .media_ops
-            .preview_sprite(&input, &output, interval, &context.cancel_flag())?;
+        provider.preview_sprite(&input, &output, interval, &context.cancel_flag())?;
 
         let size = std::fs::metadata(&output)
             .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
@@ -529,6 +663,95 @@ impl JobHandler for PreviewSpriteHandler {
     }
 }
 
+/// The variant key for a negotiated target transcode (T05 interface).
+///
+/// T05 calls this to look up an existing variant and to build the job dedupe
+/// key; [`TranscodeHandler`] records the variant under the very same key. The
+/// key is a pure, deterministic function of every target field that can change
+/// the output plus the effective audio stream:
+///
+/// * `container`, `video_codec`, `audio_codec`, `video_bitrate_bps`,
+///   `max_width`, `max_height`, `max_bit_depth`, `hdr`;
+/// * the effective audio stream: the explicit `audio_stream` argument when
+///   present, else `target.audio_stream` (`auto` when neither is set);
+/// * `hardware_acceleration` is intentionally excluded: it is an optimisation
+///   hint only, the old variant key never included it either, and a hardware
+///   encode and its CPU fallback produce the same target and share one variant
+///   file (a fallback overwrites/replaces the same entry instead of leaving two
+///   cached variants for one target).
+///
+/// The value is filename-safe (`[a-z0-9_-]`) and lives in its own `neg1_`
+/// namespace, so it can never collide with an old
+/// [`crate::playback::transcode_variant_key`] value (`h264_aac`, `remux_h264`,
+/// `remux_h264_aac` and their `_a<index>` forms).
+///
+/// Format:
+/// `neg1_<container>_v-<video>_a-<audio>_vb-<bitrate>_w-<width>_h-<height>_bd-<depth>_hdr-<hdr>_as-<audio>`
+/// where an absent field is `none` and every non-alphanumeric byte inside a
+/// value is escaped as `-<two lowercase hex digits>` (so field values never
+/// contain the `_` separator). Example for MP4 / H.264 / AAC with no limits:
+/// `neg1_mp4_v-h264_a-aac_vb-none_w-none_h-none_bd-none_hdr-none_as-auto`.
+///
+/// If the explicit `audio_stream` and `target.audio_stream` are both present
+/// and differ, the key records both (`as-a3-t4`) and [`TranscodeHandler`]
+/// rejects that payload before creating an output; a conflicting payload can
+/// therefore never alias the variant of a valid stream choice.
+pub fn negotiated_variant_key(target: &PlaybackTarget, audio_stream: Option<usize>) -> String {
+    fn component(raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        let mut escaped = String::with_capacity(lower.len());
+        for byte in lower.bytes() {
+            if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+                escaped.push(char::from(byte));
+            } else {
+                escaped.push('-');
+                escaped.push_str(&format!("{byte:02x}"));
+            }
+        }
+        escaped
+    }
+    fn optional(raw: Option<&str>) -> String {
+        raw.map(component)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    let container = optional(target.container.as_deref());
+    let video = optional(target.video_codec.as_deref());
+    let audio = optional(target.audio_codec.as_deref());
+    let bitrate = target
+        .video_bitrate_bps
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let width = target
+        .max_width
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let height = target
+        .max_height
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let depth = target
+        .max_bit_depth
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let hdr = target
+        .hdr
+        .map(|format| component(format.as_str()))
+        .unwrap_or_else(|| "none".to_string());
+    let stream = match (audio_stream, target.audio_stream) {
+        (Some(explicit), Some(from_target)) if explicit != from_target => {
+            format!("a{explicit}-t{from_target}")
+        }
+        (Some(explicit), _) => format!("a{explicit}"),
+        (None, Some(from_target)) => format!("a{from_target}"),
+        (None, None) => "auto".to_string(),
+    };
+    format!(
+        "neg1_{container}_v-{video}_a-{audio}_vb-{bitrate}_w-{width}_h-{height}_bd-{depth}_hdr-{hdr}_as-{stream}"
+    )
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TranscodePayload {
     media_id: i64,
@@ -537,6 +760,11 @@ struct TranscodePayload {
     /// ffmpeg stream index of the audio track to keep; omitted = first track.
     #[serde(default)]
     audio_stream: Option<usize>,
+    /// Negotiated T04 target (T05 interface). When absent the old preset path
+    /// runs unchanged; when present the handler executes the target and
+    /// ignores `preset`.
+    #[serde(default)]
+    target: Option<PlaybackTarget>,
 }
 
 struct TranscodeHandler(Arc<Shared>);
@@ -548,6 +776,9 @@ impl JobHandler for TranscodeHandler {
 
     fn run(&self, context: &JobContext) -> Result<JobOutcome> {
         let payload: TranscodePayload = context.payload()?;
+        if let Some(target) = payload.target.as_ref() {
+            return self.run_target(context, payload.media_id, target, payload.audio_stream);
+        }
         let preset_name = payload
             .preset
             .unwrap_or_else(|| DEFAULT_TRANSCODE_PRESET.to_string());
@@ -562,6 +793,11 @@ impl JobHandler for TranscodeHandler {
         let media = service
             .get_media(payload.media_id)?
             .ok_or_else(|| KernelError::NotFound(format!("media {}", payload.media_id)))?;
+        let operation = preset_operation(&preset);
+        let provider = match acquire_processing(&self.0, operation) {
+            Ok(provider) => provider,
+            Err(outcome) => return Ok(*outcome),
+        };
         let input = media_input(&media, self.0.stream_base.as_deref())?;
         if let MediaInput::Path(path) = &input {
             if !path.is_file() {
@@ -584,7 +820,7 @@ impl JobHandler for TranscodeHandler {
             media.modified_at
         );
         let output = self.0.transcode_dir.join(&filename);
-        let hwaccel = self.0.media_ops.hwaccel();
+        let hwaccel = provider.hwaccel();
         let options = TranscodeOptions {
             hwaccel,
             audio_stream: payload.audio_stream,
@@ -593,7 +829,8 @@ impl JobHandler for TranscodeHandler {
 
         context.report_progress(0.0, Some("transcoding"));
         let mut fallback = false;
-        match self.0.media_ops.transcode(
+        let mut progress = progress_reporter(context);
+        match provider.transcode(
             &input,
             &output,
             &preset,
@@ -602,7 +839,7 @@ impl JobHandler for TranscodeHandler {
                 duration_secs: media.duration,
                 cancel: &cancel,
             },
-            progress_reporter(context),
+            &mut progress,
         ) {
             Ok(()) => {}
             // Any failure of a hardware encode is worth one CPU attempt. The
@@ -624,7 +861,8 @@ impl JobHandler for TranscodeHandler {
                     "hardware encoder failed, retrying on the CPU: {error}"
                 );
                 context.report_progress(0.0, Some("hardware encoder failed, retrying on CPU"));
-                self.0.media_ops.transcode(
+                let mut progress = progress_reporter(context);
+                provider.transcode(
                     &input,
                     &output,
                     &preset,
@@ -636,7 +874,7 @@ impl JobHandler for TranscodeHandler {
                         duration_secs: media.duration,
                         cancel: &cancel,
                     },
-                    progress_reporter(context),
+                    &mut progress,
                 )?;
                 fallback = true;
             }
@@ -662,6 +900,135 @@ impl JobHandler for TranscodeHandler {
             "hwaccel": if fallback { "cpu" } else { hwaccel.as_str() },
         }))
     }
+}
+
+impl TranscodeHandler {
+    /// Execute a negotiated T04 target. Every rejection happens before the
+    /// output path is touched, so an unsupported target or missing encoder
+    /// never leaves a file or a variant behind.
+    fn run_target(
+        &self,
+        context: &JobContext,
+        media_id: i64,
+        target: &PlaybackTarget,
+        audio_stream: Option<usize>,
+    ) -> Result<JobOutcome> {
+        let variant_key = negotiated_variant_key(target, audio_stream);
+        // A conflicting explicit/target stream is invalid, never guessed: the
+        // key names both and no output is produced.
+        let audio_stream = target_audio_stream(target, audio_stream)?;
+        // Static target matrix first: container, codecs, limits and copy/HDR
+        // rules are checked before any capability or filesystem work.
+        let _spec = crate::backends::target_spec(target).map_err(target_rejection_error)?;
+
+        let service = MediaService::new(self.0.db.clone());
+        let media = service
+            .get_media(media_id)?
+            .ok_or_else(|| KernelError::NotFound(format!("media {media_id}")))?;
+        let input = media_input(&media, self.0.stream_base.as_deref())?;
+        if let MediaInput::Path(path) = &input {
+            if !path.is_file() {
+                return Err(KernelError::NotFound(format!(
+                    "media file is missing: {}",
+                    path.display()
+                )));
+            }
+        }
+
+        let operation = target_operation(target);
+        let provider = match acquire_processing(&self.0, operation) {
+            Ok(provider) => provider,
+            Err(outcome) => return Ok(*outcome),
+        };
+        let cancel = context.cancel_flag();
+        let source_hdr = provider.source_is_hdr(&input, &cancel);
+        // Capability + encoder resolution: missing ffmpeg, a missing target
+        // encoder or unconfirmed tone-map filters reject here, before any
+        // output file exists.
+        let plan = provider
+            .plan_target_transcode(target, source_hdr)
+            .map_err(target_rejection_error)?;
+
+        let filename = negotiated_variant_filename(&media, &variant_key);
+        let output = self.0.transcode_dir.join(&filename);
+        context.report_progress(0.0, Some("transcoding"));
+        let mut progress = progress_reporter(context);
+        provider.transcode_target(
+            &input,
+            &output,
+            &plan,
+            audio_stream,
+            &TranscodeRequest {
+                options: TranscodeOptions {
+                    hwaccel: HwAccel::None,
+                    audio_stream,
+                },
+                duration_secs: media.duration,
+                cancel: &cancel,
+            },
+            &mut progress,
+        )?;
+
+        let size = std::fs::metadata(&output)
+            .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        // The same key is recorded on the variant row T05 looks up.
+        service.record_variant_for_media(&media, "transcode", &variant_key, &filename, size)?;
+        context.report_progress(1.0, Some("transcode ready"));
+        JobOutcome::json(serde_json::json!({
+            "path": filename,
+            "variant_key": variant_key,
+            "size": size,
+            "hwaccel": "cpu",
+            "negotiated": true,
+        }))
+    }
+}
+
+/// Resolve the audio stream a target job maps: the explicit payload field wins,
+/// else the target's own field. Conflicting values are rejected, never guessed.
+fn target_audio_stream(target: &PlaybackTarget, explicit: Option<usize>) -> Result<Option<usize>> {
+    match (explicit, target.audio_stream) {
+        (Some(explicit), Some(from_target)) if explicit != from_target => {
+            Err(KernelError::InvalidInput(format!(
+                "invalid transcode target: payload audio_stream {explicit} conflicts with target.audio_stream {from_target}"
+            )))
+        }
+        (Some(explicit), _) => Ok(Some(explicit)),
+        (None, Some(from_target)) => Ok(Some(from_target)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn target_rejection_error(rejection: localreel_kernel::media_ops::TargetRejection) -> KernelError {
+    KernelError::InvalidInput(format!(
+        "unsupported transcode target [{}]: {}",
+        rejection.code, rejection.message
+    ))
+}
+
+/// Output filename for a negotiated target variant.
+///
+/// Derived from the variant key (not from a preset), so it never matches an
+/// old `transcode_<uid>_<preset>_<audio>_<size>_<modified>.mp4` file and can
+/// never overwrite an unconstrained legacy variant. The full key is recorded
+/// on the variant row; the filename carries a stable 80-bit fingerprint so it
+/// stays bounded and filename-safe even for long target values.
+fn negotiated_variant_filename(media: &crate::model::Media, variant_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(variant_key.as_bytes());
+    let mut fingerprint = String::with_capacity(20);
+    for byte in digest.iter().take(10) {
+        fingerprint.push_str(&format!("{byte:02x}"));
+    }
+    format!(
+        "transcode_{}_neg1_{}_{}_{}.mp4",
+        sanitize_component(&media.uid, 40),
+        fingerprint,
+        media.file_size,
+        media.modified_at
+    )
 }
 
 /// Throttled progress reporting for one transcode attempt.
@@ -703,6 +1070,10 @@ impl JobHandler for HlsPackageHandler {
         let media = service
             .get_media(payload.media_id)?
             .ok_or_else(|| KernelError::NotFound(format!("media {}", payload.media_id)))?;
+        let provider = match acquire_processing(&self.0, ProcessingOperation::HlsPackage) {
+            Ok(provider) => provider,
+            Err(outcome) => return Ok(*outcome),
+        };
         let input = media_input(&media, self.0.stream_base.as_deref())?;
         if let MediaInput::Path(path) = &input {
             if !path.is_file() {
@@ -739,7 +1110,10 @@ impl JobHandler for HlsPackageHandler {
             std::fs::remove_dir_all(&temp_dir).ok();
         }
         context.report_progress(0.05, Some("packaging hls"));
-        self.0.media_ops.package_hls(
+        let mut progress = |progress: f64| {
+            context.report_progress(0.05 + progress * 0.9, Some("packaging hls"));
+        };
+        provider.package_hls(
             &input,
             &temp_dir,
             &HlsRequest {
@@ -748,7 +1122,7 @@ impl JobHandler for HlsPackageHandler {
                 audio_stream: payload.audio_stream,
                 cancel: &context.cancel_flag(),
             },
-            |progress| context.report_progress(0.05 + progress * 0.9, Some("packaging hls")),
+            &mut progress,
         )?;
 
         if final_dir.exists() {
@@ -953,6 +1327,7 @@ impl JobHandler for RestoreBackupHandler {
                 thumbnail_dir: &self.0.thumbnail_dir,
                 dry_run: false,
                 cancel: &cancel,
+                processing: Some(&self.0.processing),
             },
             &mut progress,
         )?;
@@ -989,6 +1364,7 @@ impl JobHandler for RestoreBackupFileHandler {
                     thumbnail_dir: &self.0.thumbnail_dir,
                     dry_run: false,
                     cancel: &cancel,
+                    processing: Some(&self.0.processing),
                 },
                 &mut progress,
             )?;
@@ -1030,11 +1406,348 @@ mod tests {
 
     use crate::migrations;
 
+    fn fake_binary(
+        dir: &std::path::Path,
+        name: &str,
+        windows_body: &str,
+        unix_body: &str,
+    ) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            let path = dir.join(format!("{name}.cmd"));
+            std::fs::write(&path, windows_body).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            let _ = windows_body;
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = dir.join(name);
+            std::fs::write(&path, unix_body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+    }
+
+    async fn wait_for_idle_jobs(queue: &JobQueue, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let jobs = queue.list_recent(100).unwrap();
+            if jobs
+                .iter()
+                .all(|job| job.status != "queued" && job.status != "running")
+            {
+                return;
+            }
+            if Instant::now() > deadline {
+                panic!("jobs did not become idle: {jobs:#?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn insert_test_state(service: &MediaService, media_id: i64) {
+        let mut state = service.get_state(1, media_id).unwrap();
+        state.favorite = true;
+        state.position = 42.5;
+        state.duration = 120.0;
+        service.save_state(&state).unwrap();
+    }
+
     #[cfg(windows)]
     const FAKE_FFPROBE: &str = "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\necho {\"format\":{\"duration\":\"2.0\",\"bit_rate\":\"123\"},\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":320,\"height\":240},{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}]}\r\nexit /b 0\r\n";
 
     #[cfg(windows)]
-    const FAKE_FFMPEG: &str = "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\nsetlocal enabledelayedexpansion\r\nset \"out=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nset \"out=%~1\"\r\nshift\r\ngoto loop\r\n:done\r\nif defined out echo fake>\"%out%\"\r\nexit /b 0\r\n";
+    const FAKE_FFMPEG: &str = "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\nsetlocal enabledelayedexpansion\r\nset \"out=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nset \"out=%~1\"\r\nshift\r\ngoto loop\r\n:done\r\nif not defined out exit /b 1\r\nif \"%out:~0,1%\"==\"-\" exit /b 0\r\necho fake>\"%out%\"\r\nexit /b 0\r\n";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_probe_tool_keeps_media_visible_after_restart_and_retires_probe_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("missing-tool.db");
+        let media_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let file = media_dir.join("短片.webm");
+        let bytes = b"portrait-webm-fixture".to_vec();
+        std::fs::write(&file, &bytes).unwrap();
+
+        let media_id = {
+            let db = Database::open(db_path.to_str().unwrap(), 1).unwrap();
+            kernel_migrations::apply(&db, "kernel", localreel_kernel::jobs::migrations()).unwrap();
+            kernel_migrations::apply(&db, "media", migrations::list()).unwrap();
+            let service = MediaService::new(db.clone());
+            let source = service.add_source(media_dir.to_str().unwrap()).unwrap();
+            let ops = Arc::new(MediaOps::new(
+                dir.path().join("missing-ffmpeg.exe"),
+                dir.path().join("missing-ffprobe.exe"),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ));
+            let queue = JobQueue::new(db.clone(), EventBus::new(32));
+            let mut registry = JobRegistry::new();
+            MediaJobs::new(
+                db.clone(),
+                ops,
+                dir.path().join("thumbnails"),
+                dir.path().join("transcodes"),
+            )
+            .register(&mut registry);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker = JobWorker::new(
+                queue.clone(),
+                Arc::new(registry),
+                "missing-tool-worker",
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+            )
+            .spawn_with_shutdown(shutdown.clone());
+
+            queue
+                .enqueue(
+                    "scan_source",
+                    &serde_json::json!({ "source_id": source.id }).to_string(),
+                    Some(&format!("scan:{}", source.id)),
+                    1,
+                )
+                .unwrap();
+            wait_for_idle_jobs(&queue, Duration::from_secs(12)).await;
+
+            let jobs = queue.list_recent(50).unwrap();
+            let scan = jobs
+                .iter()
+                .find(|job| job.kind == "scan_source")
+                .expect("scan job");
+            assert_eq!(scan.status, "succeeded");
+            let probes: Vec<_> = jobs
+                .iter()
+                .filter(|job| job.kind == "probe_media")
+                .collect();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(
+                probes[0].attempts, 1,
+                "a missing tool is permanent and must not consume retries"
+            );
+            assert_eq!(probes[0].status, "succeeded");
+            let result: serde_json::Value =
+                serde_json::from_str(probes[0].result.as_deref().unwrap()).unwrap();
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["failure"]["kind"], "spawn-failed");
+            assert!(
+                result["failure"].get("detail").is_none(),
+                "local diagnostics must not enter the user-visible job result"
+            );
+
+            let media_id: i64 = db
+                .with_read(|connection| {
+                    Ok(connection.query_row("SELECT id FROM media", [], |row| row.get(0))?)
+                })
+                .unwrap();
+            assert!(service
+                .get_media(media_id)
+                .unwrap()
+                .unwrap()
+                .missing_at
+                .is_none());
+            insert_test_state(&service, media_id);
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+            shutdown.store(true, Ordering::SeqCst);
+            worker.await.unwrap();
+            media_id
+        };
+
+        // A fresh process (new connection, service and queue) sees the same row,
+        // readable original and user state after the probe failure.
+        let db = Database::open(db_path.to_str().unwrap(), 1).unwrap();
+        let service = MediaService::new(db.clone());
+        let media = service.get_media(media_id).unwrap().unwrap();
+        assert!(media.missing_at.is_none());
+        let state = service.get_state(1, media_id).unwrap();
+        assert!(state.favorite);
+        assert_eq!(state.position, 42.5);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        // Only a complete scan that actually misses the file marks it missing.
+        std::fs::remove_file(&file).unwrap();
+        let source = service.add_source(media_dir.to_str().unwrap()).unwrap();
+        let discovery = crate::scan::discover_source(&db, &source).unwrap();
+        assert_eq!(discovery.missing, 1);
+        assert!(service
+            .get_media(media_id)
+            .unwrap()
+            .unwrap()
+            .missing_at
+            .is_some());
+        assert!(service.probe_candidate_ids(source.id).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn corrupt_input_failure_keeps_media_visible_and_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("corrupt.db").to_str().unwrap(), 1).unwrap();
+        kernel_migrations::apply(&db, "kernel", localreel_kernel::jobs::migrations()).unwrap();
+        kernel_migrations::apply(&db, "media", migrations::list()).unwrap();
+
+        let media_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("broken.mp4"), b"not a video").unwrap();
+        let service = MediaService::new(db.clone());
+        let source = service.add_source(media_dir.to_str().unwrap()).unwrap();
+
+        let ffprobe = fake_binary(
+            dir.path(),
+            "corrupt_ffprobe",
+            "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\necho Invalid data found when processing input 1>&2\r\nexit /b 1\r\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\necho 'Invalid data found when processing input' >&2\nexit 1\n",
+        );
+        let ops = Arc::new(MediaOps::new(
+            dir.path().join("missing-ffmpeg.exe"),
+            ffprobe,
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        ));
+        let queue = JobQueue::new(db.clone(), EventBus::new(32));
+        let mut registry = JobRegistry::new();
+        MediaJobs::new(
+            db.clone(),
+            ops,
+            dir.path().join("thumbnails"),
+            dir.path().join("transcodes"),
+        )
+        .register(&mut registry);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = JobWorker::new(
+            queue.clone(),
+            Arc::new(registry),
+            "corrupt-worker",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+        )
+        .spawn_with_shutdown(shutdown.clone());
+
+        queue
+            .enqueue(
+                "scan_source",
+                &serde_json::json!({ "source_id": source.id }).to_string(),
+                Some(&format!("scan:{}", source.id)),
+                1,
+            )
+            .unwrap();
+        wait_for_idle_jobs(&queue, Duration::from_secs(12)).await;
+
+        let jobs = queue.list_recent(50).unwrap();
+        let probes: Vec<_> = jobs
+            .iter()
+            .filter(|job| job.kind == "probe_media")
+            .collect();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].attempts, 1);
+        assert_eq!(probes[0].status, "succeeded");
+        let result: serde_json::Value =
+            serde_json::from_str(probes[0].result.as_deref().unwrap()).unwrap();
+        assert_eq!(result["failure"]["kind"], "unsupported");
+        let media = service
+            .list_media(10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.filename == "broken.mp4")
+            .unwrap();
+        assert!(
+            media.missing_at.is_none(),
+            "a failed probe must not decide that the file is gone"
+        );
+
+        shutdown.store(true, Ordering::SeqCst);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceled_probe_keeps_media_visible_and_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("cancel.db").to_str().unwrap(), 1).unwrap();
+        kernel_migrations::apply(&db, "kernel", localreel_kernel::jobs::migrations()).unwrap();
+        kernel_migrations::apply(&db, "media", migrations::list()).unwrap();
+        let media_dir = dir.path().join("videos");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("slow.mp4"), b"not a video").unwrap();
+        let service = MediaService::new(db.clone());
+        let source = service.add_source(media_dir.to_str().unwrap()).unwrap();
+        crate::scan::discover_source(&db, &source).unwrap();
+        let media_id: i64 = db
+            .with_read(|connection| {
+                Ok(connection.query_row("SELECT id FROM media", [], |row| row.get(0))?)
+            })
+            .unwrap();
+
+        let ffprobe = fake_binary(
+            dir.path(),
+            "slow_ffprobe",
+            "@echo off\r\nif \"%~1\"==\"-version\" exit /b 0\r\nping -n 30 127.0.0.1 >nul\r\nexit /b 1\r\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\nsleep 30\nexit 1\n",
+        );
+        let ops = Arc::new(MediaOps::new(
+            dir.path().join("missing-ffmpeg.exe"),
+            ffprobe,
+            Duration::from_secs(20),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        ));
+        let queue = JobQueue::new(db.clone(), EventBus::new(32));
+        let mut registry = JobRegistry::new();
+        MediaJobs::new(
+            db.clone(),
+            ops,
+            dir.path().join("thumbnails"),
+            dir.path().join("transcodes"),
+        )
+        .register(&mut registry);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = JobWorker::new(
+            queue.clone(),
+            Arc::new(registry),
+            "cancel-worker",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+        )
+        .spawn_with_shutdown(shutdown.clone());
+
+        let job_id = queue
+            .enqueue(
+                "probe_media",
+                &serde_json::json!({ "media_id": media_id }).to_string(),
+                None,
+                3,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let job = queue.get(&job_id).unwrap().unwrap();
+            if job.status == "running" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "probe did not start: {job:#?}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(queue.cancel(&job_id).unwrap());
+        wait_for_idle_jobs(&queue, Duration::from_secs(12)).await;
+
+        let job = queue.get(&job_id).unwrap().unwrap();
+        assert_eq!(job.status, "canceled");
+        assert_eq!(job.attempts, 1);
+        assert!(service
+            .get_media(media_id)
+            .unwrap()
+            .unwrap()
+            .missing_at
+            .is_none());
+
+        shutdown.store(true, Ordering::SeqCst);
+        worker.await.unwrap();
+    }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1177,7 +1890,8 @@ JSON
 if [ "$1" = "-version" ]; then exit 0; fi
 last=""
 for arg in "$@"; do last="$arg"; done
-if [ -n "$last" ]; then printf fake > "$last"; fi
+case "$last" in ""|-*) exit 0 ;; esac
+printf fake > "$last"
 exit 0
 "#,
         )
@@ -1362,6 +2076,231 @@ exit 0
             series_title: None,
             episode: None,
             series_id: None,
+        }
+    }
+
+    #[derive(Debug)]
+    struct AltThumbnailProvider;
+
+    impl localreel_media_processing::MediaProcessingProvider for AltThumbnailProvider {
+        fn provider(&self) -> &'static str {
+            "media.processing.test-alt-thumbnail"
+        }
+
+        fn capabilities(&self) -> localreel_media_processing::ProcessingCapabilities {
+            localreel_media_processing::ProcessingCapabilities {
+                thumbnail: localreel_media_processing::OperationState::Available,
+                ..localreel_media_processing::ProcessingCapabilities::all_missing()
+            }
+        }
+    }
+
+    impl MediaExecutionProvider for AltThumbnailProvider {
+        fn thumbnail(
+            &self,
+            _input: &MediaInput,
+            output: &std::path::Path,
+            _at_secs: f64,
+            _width: u32,
+            _cancel: &AtomicBool,
+        ) -> Result<()> {
+            std::fs::write(output, b"alt-thumbnail-bytes")?;
+            Ok(())
+        }
+    }
+
+    fn processing_wiring_fixture(
+        label: &str,
+    ) -> (tempfile::TempDir, Database, MediaService, i64, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("videos");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("movie.mp4");
+        std::fs::write(&file, b"original-media-bytes").unwrap();
+        let db =
+            Database::open(dir.path().join(format!("{label}.db")).to_str().unwrap(), 1).unwrap();
+        kernel_migrations::apply(&db, "kernel", localreel_kernel::jobs::migrations()).unwrap();
+        kernel_migrations::apply(&db, "media", migrations::list()).unwrap();
+        kernel_migrations::apply(
+            &db,
+            "media.processing",
+            localreel_media_processing::migration_list(),
+        )
+        .unwrap();
+        let service = MediaService::new(db.clone());
+        let source = service.add_source(root.to_str().unwrap()).unwrap();
+        let media_id = db
+            .with_write(|connection| {
+                connection.execute(
+                    "INSERT INTO media (uid, source_id, uri, canonical_path, filename,
+                         duration, width, height, file_size, modified_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'movie.mp4', 600.0, 1920, 1080, 20, 100, 1, 1)",
+                    (
+                        format!("uid-{label}"),
+                        source.id,
+                        MediaUri::Local(file.clone()).to_uri(),
+                        file.to_string_lossy().to_string(),
+                    ),
+                )?;
+                Ok(connection.last_insert_rowid())
+            })
+            .unwrap();
+        let thumbnail_dir = dir.path().join("thumbnails");
+        (dir, db, service, media_id, thumbnail_dir)
+    }
+
+    fn wiring_jobs(
+        db: &Database,
+        dir: &std::path::Path,
+        slot: Arc<MediaProcessingSlot>,
+    ) -> MediaJobs {
+        let ops = Arc::new(MediaOps::new(
+            dir.join("missing-ffmpeg.exe"),
+            dir.join("missing-ffprobe.exe"),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ));
+        MediaJobs::with_storage(
+            db.clone(),
+            ops,
+            dir.join("thumbnails"),
+            dir.join("transcodes"),
+            Arc::new(StorageRegistry::new()),
+        )
+        .with_processing_slot(slot)
+    }
+
+    async fn run_single_thumbnail_job(
+        queue: &JobQueue,
+        registry: Arc<JobRegistry>,
+        media_id: i64,
+    ) -> localreel_kernel::jobs::JobRecord {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker = JobWorker::new(
+            queue.clone(),
+            registry,
+            "processing-wiring-worker",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+        )
+        .spawn_with_shutdown(shutdown.clone());
+        queue
+            .enqueue(
+                "thumbnail",
+                &serde_json::json!({ "media_id": media_id }).to_string(),
+                None,
+                3,
+            )
+            .unwrap();
+        wait_for_idle_jobs(queue, Duration::from_secs(10)).await;
+        shutdown.store(true, Ordering::SeqCst);
+        worker.await.unwrap();
+        queue
+            .list_recent(20)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.kind == "thumbnail")
+            .expect("thumbnail job")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selected_alt_processing_provider_actually_executes_the_job() {
+        let (dir, db, service, media_id, thumbnail_dir) = processing_wiring_fixture("alt-provider");
+        let slot = Arc::new(MediaProcessingSlot::new(Some(Arc::new(
+            AltThumbnailProvider,
+        ))));
+        let queue = JobQueue::new(db.clone(), EventBus::new(16));
+        let mut registry = JobRegistry::new();
+        wiring_jobs(&db, dir.path(), slot.clone()).register(&mut registry);
+        let job = run_single_thumbnail_job(&queue, Arc::new(registry), media_id).await;
+        assert_eq!(job.status, "succeeded", "{job:?}");
+        assert_eq!(job.attempts, 1);
+        let output = thumbnail_dir.join("thumb_uid-alt-provider_20_100.jpg");
+        assert_eq!(std::fs::read(&output).unwrap(), b"alt-thumbnail-bytes");
+        assert_eq!(service.cache_stats().unwrap().thumbnail_count, 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("videos/movie.mp4")).unwrap(),
+            b"original-media-bytes"
+        );
+        assert_eq!(
+            slot.active_provider(),
+            Some("media.processing.test-alt-thumbnail")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disabled_or_missing_provider_refuses_before_output_and_does_not_retry() {
+        for disabled_after_enqueue in [false, true] {
+            let (dir, db, service, media_id, thumbnail_dir) =
+                processing_wiring_fixture(if disabled_after_enqueue {
+                    "disabled-slot"
+                } else {
+                    "missing-slot"
+                });
+            let slot = if disabled_after_enqueue {
+                Arc::new(MediaProcessingSlot::new(Some(Arc::new(
+                    AltThumbnailProvider,
+                ))))
+            } else {
+                Arc::new(MediaProcessingSlot::missing())
+            };
+            let queue = JobQueue::new(db.clone(), EventBus::new(16));
+            let mut registry = JobRegistry::new();
+            wiring_jobs(&db, dir.path(), slot.clone()).register(&mut registry);
+            let registry = Arc::new(registry);
+            queue
+                .enqueue(
+                    "thumbnail",
+                    &serde_json::json!({ "media_id": media_id }).to_string(),
+                    None,
+                    3,
+                )
+                .unwrap();
+            if disabled_after_enqueue {
+                slot.disable();
+            }
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let worker = JobWorker::new(
+                queue.clone(),
+                registry,
+                "disabled-provider-worker",
+                Duration::from_secs(10),
+                Duration::from_millis(20),
+            )
+            .spawn_with_shutdown(shutdown.clone());
+            wait_for_idle_jobs(&queue, Duration::from_secs(10)).await;
+            shutdown.store(true, Ordering::SeqCst);
+            worker.await.unwrap();
+            let job = queue
+                .list_recent(20)
+                .unwrap()
+                .into_iter()
+                .find(|job| job.kind == "thumbnail")
+                .expect("thumbnail job");
+            assert_eq!(
+                job.status, "succeeded",
+                "controlled refusal is not a retryable error"
+            );
+            assert_eq!(job.attempts, 1);
+            let result: serde_json::Value =
+                serde_json::from_str(job.result.as_deref().unwrap()).unwrap();
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["code"], "media_processing_unavailable");
+            assert_eq!(result["operation"], "thumbnail");
+            let output = thumbnail_dir.join(format!(
+                "thumb_uid-{}_{}_{}.jpg",
+                if disabled_after_enqueue {
+                    "disabled-slot"
+                } else {
+                    "missing-slot"
+                },
+                20,
+                100
+            ));
+            assert!(!output.exists(), "no thumbnail may be written");
+            assert_eq!(service.cache_stats().unwrap().thumbnail_count, 0);
+            assert_eq!(slot.active_provider(), None);
         }
     }
 }

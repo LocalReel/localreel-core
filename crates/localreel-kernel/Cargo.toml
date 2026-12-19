@@ -8,16 +8,15 @@ description = "Generic LocalReel capabilities: config, SQLite, jobs, events, sto
 publish = false
 
 [dependencies]
-thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
-tokio.workspace = true
-rusqlite.workspace = true
-uuid.workspace = true
 tracing.workspace = true
-walkdir.workspace = true
+localreel-foundation = { path = "../localreel-foundation" }
+localreel-db = { path = "../localreel-db" }
+localreel-jobs = { path = "../localreel-jobs" }
+localreel-storage-local = { path = "../localreel-storage-local" }
 
 [dev-dependencies]
 tempfile.workspace = true

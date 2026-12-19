@@ -1112,6 +1112,101 @@ pub fn set_plugin_enabled(path: &Path, package: &str, enabled: bool) -> Result<b
     Ok(true)
 }
 
+fn json_to_toml_value(value: &serde_json::Value) -> Option<toml_edit::Value> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(value) => Some(toml_edit::Value::from(*value)),
+        serde_json::Value::Number(value) => value
+            .as_i64()
+            .map(toml_edit::Value::from)
+            .or_else(|| value.as_f64().map(toml_edit::Value::from)),
+        serde_json::Value::String(value) => Some(toml_edit::Value::from(value.as_str())),
+        serde_json::Value::Array(items) => {
+            let mut array = toml_edit::Array::new();
+            for item in items {
+                array.push(json_to_toml_value(item)?);
+            }
+            Some(toml_edit::Value::Array(array))
+        }
+        serde_json::Value::Object(_) => None,
+    }
+}
+
+fn json_to_toml_item(value: &serde_json::Value) -> Option<toml_edit::Item> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(map) => {
+            let mut table = toml_edit::Table::new();
+            for (key, value) in map {
+                if let Some(item) = json_to_toml_item(value) {
+                    table.insert(key, item);
+                }
+            }
+            Some(toml_edit::Item::Table(table))
+        }
+        value => json_to_toml_value(value).map(toml_edit::Item::Value),
+    }
+}
+
+/// Persist one plugin's configuration under its matching `[[plugins]]` entry.
+///
+/// The staged-package install API accepts a `config` object so a signed package
+/// can be installed with its operator settings. Writing only the runtime spec
+/// would lose those settings on the next server start, so the matching entry's
+/// `config` table is replaced here as part of the same install. Returns
+/// `Ok(false)` when the installed package has no matching configuration entry.
+pub fn set_plugin_config(path: &Path, package: &str, config: &serde_json::Value) -> Result<bool> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| KernelError::Config(format!("cannot read {}: {error}", path.display())))?;
+    let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+        KernelError::Config(format!("cannot parse {}: {error}", path.display()))
+    })?;
+    let wanted = normalize_package(package);
+    let mut found = false;
+    if let Some(plugins) = document
+        .get_mut("plugins")
+        .and_then(|item| item.as_array_of_tables_mut())
+    {
+        for entry in plugins.iter_mut() {
+            let Some(value) = entry.get("package").and_then(|item| item.as_str()) else {
+                continue;
+            };
+            if normalize_package(value) != wanted {
+                continue;
+            }
+            match json_to_toml_item(config) {
+                Some(item) => {
+                    entry.insert("config", item);
+                }
+                None => {
+                    entry.remove("config");
+                }
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Ok(false);
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "localreel.toml".to_string());
+    let temp = path.with_file_name(format!(".{file_name}.tmp"));
+    std::fs::write(&temp, document.to_string()).map_err(|error| {
+        KernelError::Config(format!("cannot write {}: {error}", temp.display()))
+    })?;
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        KernelError::Config(format!("cannot replace {}: {error}", path.display()))
+    })?;
+    Ok(true)
+}
+
 /// Drop one `[[plugins]]` entry from the configuration file.
 ///
 /// Uninstalling is not "enabled = false": the entry has to be gone, otherwise
@@ -1811,6 +1906,49 @@ package = "plugins/other.lrplug"
         assert_eq!(parsed.plugins.len(), 1);
         assert!(parsed.plugins[0].enabled);
         assert_eq!(parsed.plugins[0].publisher.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn setting_plugin_config_persists_json_and_preserves_other_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("localreel.toml");
+        std::fs::write(
+            &path,
+            r#"# operator notes
+[[plugins]]
+package = "plugins/demo.lrplug"
+enabled = true
+
+[[plugins]]
+package = "plugins/other.lrplug"
+enabled = false
+"#,
+        )
+        .unwrap();
+        let config = serde_json::json!({
+            "base_url": "http://127.0.0.1:4567/dav/library",
+            "password": "secret",
+            "root": "C:/strm",
+            "count": 2,
+            "nested": {"enabled": true},
+            "arr": ["a", "b"],
+        });
+        assert!(set_plugin_config(&path, "plugins\\demo.lrplug", &config).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# operator notes"));
+        let parsed: ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.plugins[0].config["base_url"], config["base_url"]);
+        assert_eq!(parsed.plugins[0].config["password"], "secret");
+        assert_eq!(parsed.plugins[0].config["root"], "C:/strm");
+        assert_eq!(parsed.plugins[0].config["count"], 2);
+        assert_eq!(parsed.plugins[0].config["nested"]["enabled"], true);
+        assert_eq!(parsed.plugins[0].config["arr"][1], "b");
+        assert_eq!(
+            parsed.plugins[0].package,
+            std::path::PathBuf::from("plugins/demo.lrplug")
+        );
+        assert!(parsed.plugins[1].config.is_null());
+        assert!(!set_plugin_config(&path, "plugins/missing.lrplug", &config).unwrap());
     }
 
     #[test]

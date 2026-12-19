@@ -1,8 +1,10 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
+use localreel_media_library::library::upsert_legacy_source_in_transaction;
+use localreel_user_state::UserStateStore;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,38 @@ pub const BACKUP_VERSION: u32 = BACKUP_FORMAT_VERSION;
 pub const MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 /// Uploaded restores use a separate, larger limit; the importer keeps 32 MiB.
 pub const MAX_BACKUP_RESTORE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// An OS-exclusive lease over the business owner seat. It must be held for the
+/// whole import transaction; the plugin acquires the same file lock *before*
+/// opening the database, so the two can never write concurrently.
+pub(crate) struct BusinessOwnerLease {
+    _file: std::fs::File,
+}
+
+/// Keep the lock path independent of relative path spelling/case. The plugin
+/// sidecar computes the same canonical `<db>.business-owner.lock` path.
+pub(crate) fn business_owner_lock_path(db: &Database) -> PathBuf {
+    let path = Path::new(db.path());
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(format!("{}.business-owner.lock", canonical.display()))
+}
+
+pub(crate) fn acquire_business_owner_lease(db: &Database) -> Result<BusinessOwnerLease> {
+    let path = business_owner_lock_path(db);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match fs4::fs_std::FileExt::try_lock_exclusive(&file)? {
+        true => Ok(BusinessOwnerLease { _file: file }),
+        false => Err(KernelError::Conflict(
+            "the business service plugin is active for this database; stop it before importing/restoring"
+                .into(),
+        )),
+    }
+}
 
 /// Validate a backup with the shared format rules.
 pub fn validate_backup(backup: &Backup) -> Result<()> {
@@ -140,7 +174,15 @@ pub fn export_backup(db: &Database) -> Result<Backup> {
 }
 
 pub fn import_backup(db: &Database, backup: &Backup, dry_run: bool) -> Result<BackupImportReport> {
+    let _owner_lease = if dry_run {
+        None
+    } else {
+        Some(acquire_business_owner_lease(db)?)
+    };
     validate_backup(backup)?;
+    if !dry_run {
+        return import_backup_transactional(db, backup);
+    }
     let service = MediaService::new(db.clone());
     let accounts = AccountService::new(db.clone());
     let mut report = BackupImportReport {
@@ -257,6 +299,152 @@ pub fn import_backup(db: &Database, backup: &Backup, dry_run: bool) -> Result<Ba
         }
     }
 
+    Ok(report)
+}
+
+/// All-or-nothing import of accounts, sources and media state. Pre-validation
+/// warnings are accumulated before the transaction; any database error inside
+/// the transaction rolls back every write of this import.
+fn import_backup_transactional(db: &Database, backup: &Backup) -> Result<BackupImportReport> {
+    let service = MediaService::new(db.clone());
+    let accounts = AccountService::new(db.clone());
+    let mut report = BackupImportReport {
+        dry_run: false,
+        sources: backup.sources.len(),
+        sources_added: 0,
+        users: backup.users.len(),
+        users_created: 0,
+        states: backup.states.len(),
+        imported: 0,
+        unchanged: 0,
+        missing: 0,
+        warnings: Vec::new(),
+    };
+    let mut normalized_sources = Vec::<(String, String)>::new();
+    for source in &backup.sources {
+        match service.normalize_source_uri(source) {
+            Ok((uri, kind)) => normalized_sources.push((uri, kind.to_string())),
+            Err(error) => report
+                .warnings
+                .push(format!("source '{source}' was not imported: {error}")),
+        }
+    }
+    let existing_users = accounts.list_users()?;
+    let mut planned_users = Vec::<(String, Role)>::new();
+    for restored in &backup.users {
+        if existing_users
+            .iter()
+            .any(|user| user.username.eq_ignore_ascii_case(&restored.username))
+            || planned_users
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(&restored.username))
+        {
+            continue;
+        }
+        if let Err(error) = AccountService::validate_backup_username(&restored.username) {
+            report.warnings.push(format!(
+                "account '{}' was not created: {error}",
+                restored.username
+            ));
+            continue;
+        }
+        let role = if restored.role.eq_ignore_ascii_case("admin") {
+            Role::Admin
+        } else {
+            Role::User
+        };
+        planned_users.push((restored.username.trim().to_string(), role));
+    }
+    let now = localreel_kernel::time::now_secs();
+    db.with_write(|connection| {
+        let transaction = connection.transaction()?;
+        for (uri, kind) in &normalized_sources {
+            upsert_legacy_source_in_transaction(
+                &transaction,
+                uri,
+                kind,
+                now,
+            )?;
+            report.sources_added += 1;
+        }
+        let mut user_ids: HashMap<String, i64> = existing_users
+            .iter()
+            .map(|user| (user.username.to_ascii_lowercase(), user.id))
+            .collect();
+        for (username, role) in &planned_users {
+            let id = AccountService::upsert_backup_user_in_transaction(
+                &transaction,
+                username,
+                *role,
+                now,
+            )?;
+            user_ids.insert(username.to_ascii_lowercase(), id);
+            report.users_created += 1;
+        }
+        for state in &backup.states {
+            let by_uid: Option<i64> = match &state.uid {
+                Some(uid) => transaction
+                    .query_row("SELECT id FROM media WHERE uid = ?1", [uid], |row| row.get(0))
+                    .optional()?,
+                None => None,
+            };
+            let media_id = match by_uid {
+                Some(id) => Some(id),
+                None => transaction
+                    .query_row(
+                        "SELECT id FROM media WHERE uri = ?1",
+                        [&state.path],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+            let Some(media_id) = media_id else {
+                report.missing += 1;
+                continue;
+            };
+            let user_id = match state.user.as_deref() {
+                Some(username) => match user_ids.get(&username.to_ascii_lowercase()) {
+                    Some(id) => *id,
+                    None => {
+                        report.warnings.push(format!(
+                            "state for '{username}' replayed into the owner account: that account is not in this backup"
+                        ));
+                        OWNER_ID
+                    }
+                },
+                None => OWNER_ID,
+            };
+            let mut current =
+                UserStateStore::get_state_in_transaction(&transaction, user_id, media_id)?;
+            let before = current.clone();
+            current.media_id = media_id;
+            current.user_id = user_id;
+            current.liked |= state.liked;
+            current.favorite |= state.favorite;
+            current.duration = if current.duration > 0.0 {
+                current.duration
+            } else {
+                state.duration
+            };
+            let mut position = current.position.max(state.position);
+            if current.duration > 0.0 {
+                position = position.min((current.duration - 1.0).max(0.0));
+            }
+            current.position = position;
+            let changed = before.liked != current.liked
+                || before.favorite != current.favorite
+                || (before.position - current.position).abs() > f64::EPSILON
+                || (before.duration - current.duration).abs() > f64::EPSILON;
+            if changed {
+                UserStateStore::upsert_state_in_transaction(&transaction, &current, now)?;
+                report.imported += 1;
+            } else {
+                report.unchanged += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    })?;
     Ok(report)
 }
 

@@ -6,7 +6,10 @@
 
 pub mod account;
 pub mod audit;
+pub mod backends;
 pub mod backup;
+pub mod capability;
+pub mod derived;
 pub mod gate;
 pub mod history;
 pub mod jobs;
@@ -16,6 +19,7 @@ pub mod migrations;
 pub mod model;
 pub mod playback;
 pub mod preview;
+pub mod processing_slot;
 pub mod restore;
 pub mod scan;
 pub mod series;
@@ -31,14 +35,21 @@ pub use account::{
     session_public_id, AccountService, CurrentUser, Role, Session, SessionInfo, User, UserPatch,
 };
 pub use audit::AdminAuditEntry;
+pub use backends::{MediaBackends, TargetRejection};
 pub use backup::{
     export_backup, import_backup, parse_backup, read_backup, read_backup_with_limit, Backup,
     BackupImportReport, BackupState, BackupUser, BACKUP_VERSION, MAX_BACKUP_BYTES,
     MAX_BACKUP_RESTORE_BYTES, MAX_BACKUP_USERS, MIN_BACKUP_FORMAT_VERSION,
 };
+pub use capability::{
+    register_builtin_storage, register_storage_provider, replace_storage_provider, storage_binding,
+    storage_provider_declaration, CatalogStorage, StorageProviderSpec, STORAGE_CAPABILITY,
+    STORAGE_CAPABILITY_VERSION,
+};
+pub use derived::{probe_snapshot, MediaDerivedState};
 pub use gate::{memory_pressure, ReapReport, TranscodeGate, TranscodeStatus};
 pub use history::{HistoryEntry, HistoryQuery, HistoryService, RecordInput, WatchEvent};
-pub use jobs::MediaJobs;
+pub use jobs::{negotiated_variant_key, MediaJobs};
 pub use legacy::{import_legacy, ImportReport};
 pub use metadata::{
     clean_title, confidence, provider_from_config, MetadataCandidate, MetadataProvider,
@@ -50,6 +61,7 @@ pub use model::{
 };
 pub use playback::transcode_variant_key;
 pub use preview::{preview_cues, preview_vtt, tile_size, PreviewCue};
+pub use processing_slot::{FfmpegProcessingProvider, MediaExecutionProvider, MediaProcessingSlot};
 pub use restore::{restore_backup, RestoreReport};
 pub use scan::{discover_source, discover_source_with_cancel, ScanDiscovery};
 pub use service::{MediaPageQuery, MediaService};

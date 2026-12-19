@@ -1,0 +1,19 @@
+[package]
+name = "localreel-foundation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared LocalReel foundation types: errors, event bus and time"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+tokio.workspace = true
+# Kept only for `KernelError::Database(#[from] rusqlite::Error)`; the error
+# variant and its Display text are part of the old public API and must not move.
+rusqlite.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

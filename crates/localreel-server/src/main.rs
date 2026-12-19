@@ -1,5 +1,6 @@
 mod launch;
 mod logging;
+mod media_diagnostics;
 mod tray;
 
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use clap::{Parser, Subcommand};
 use tracing::{error, info, warn};
 
 use localreel_api::AppState;
+use localreel_business_contract::BusinessEndpoint;
 use localreel_kernel::config::{Config, RunMode};
 use localreel_kernel::db::Database;
 use localreel_kernel::events::{Event, EventBus};
@@ -18,7 +20,11 @@ use localreel_kernel::jobs::{JobQueue, JobRegistry, JobWorker};
 use localreel_kernel::media_ops::MediaOps;
 use localreel_kernel::migrations;
 use localreel_media::{
-    read_backup_with_limit, restore_backup, MediaService, MAX_BACKUP_RESTORE_BYTES,
+    read_backup_with_limit, restore_backup, MediaProcessingSlot, MediaService,
+    MAX_BACKUP_RESTORE_BYTES,
+};
+use localreel_media_playback::{
+    PlaybackFacts, PlaybackMode, PlaybackStrategy, PlaybackStrategyRegistry, PlaybackUnavailable,
 };
 
 #[derive(Debug, Parser)]
@@ -201,8 +207,72 @@ fn open_database(config: &Config) -> anyhow::Result<Database> {
 fn run_migrations(db: &Database) -> anyhow::Result<()> {
     migrations::apply(db, "kernel", localreel_kernel::jobs::migrations())?;
     migrations::apply(db, "media", localreel_media::migrations::list())?;
+    migrations::apply(
+        db,
+        "media.processing",
+        localreel_media_processing::migration_list(),
+    )?;
     info!("database migrations are up to date ({})", db.path());
     Ok(())
+}
+
+/// Deterministic alternate playback strategy used by the explicit
+/// `LOCALREEL_PLAYBACK_STRATEGY=remux` verification switch. It is a simulated
+/// strategy provider (never advertised as a media engine); real deployments
+/// keep the builtin strategy unless an operator opts in.
+struct AlwaysRemuxStrategy;
+
+impl PlaybackStrategy for AlwaysRemuxStrategy {
+    fn provider(&self) -> &'static str {
+        "playback.strategy.simulated-remux"
+    }
+
+    fn mode(
+        &self,
+        _facts: &PlaybackFacts<'_>,
+    ) -> std::result::Result<PlaybackMode, PlaybackUnavailable> {
+        Ok(PlaybackMode::Remux)
+    }
+}
+
+fn playback_strategy_registry() -> anyhow::Result<PlaybackStrategyRegistry> {
+    let raw = std::env::var("LOCALREEL_PLAYBACK_STRATEGY")
+        .unwrap_or_else(|_| "builtin".to_string())
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "builtin" => Ok(PlaybackStrategyRegistry::builtin()),
+        "remux" | "alt" => Ok(PlaybackStrategyRegistry::from_provider(Some(Arc::new(
+            AlwaysRemuxStrategy,
+        )))),
+        "missing" | "none" => Ok(PlaybackStrategyRegistry::missing()),
+        other => anyhow::bail!(
+            "unknown LOCALREEL_PLAYBACK_STRATEGY '{other}' (expected builtin, remux or missing)"
+        ),
+    }
+}
+
+fn processing_slot_from_env(ops: Arc<MediaOps>) -> anyhow::Result<Arc<MediaProcessingSlot>> {
+    let raw = std::env::var("LOCALREEL_PROCESSING_PROVIDER")
+        .unwrap_or_else(|_| "builtin".to_string())
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "builtin" | "ffmpeg" => Ok(Arc::new(MediaProcessingSlot::ffmpeg(ops))),
+        "probe-only" | "alt" => Ok(Arc::new(MediaProcessingSlot::probe_only(ops))),
+        "missing" | "none" => Ok(Arc::new(MediaProcessingSlot::missing())),
+        other => anyhow::bail!(
+            "unknown LOCALREEL_PROCESSING_PROVIDER '{other}' (expected builtin, probe-only or missing)"
+        ),
+    }
+}
+
+fn scanner_available_from_env() -> bool {
+    !matches!(
+        std::env::var("LOCALREEL_MEDIA_SCANNER")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "missing" | "none" | "disabled" | "off" | "0"
+    )
 }
 
 /// How long plugin audit rows are kept. Long enough to answer "what happened
@@ -348,6 +418,8 @@ fn doctor() -> anyhow::Result<()> {
             );
         }
     }
+    let media_backends = localreel_media::backends::MediaBackends::from_media_ops(&media_ops);
+    media_diagnostics::emit_capability_report(&media_backends, |line| println!("{line}"));
     let web = if localreel_api::web::is_embedded() {
         "embedded".to_string()
     } else if let Some(dir) = config.resolved_web_dir() {
@@ -475,13 +547,14 @@ fn restore(from: PathBuf, dry_run: bool) -> anyhow::Result<()> {
     let db = open_database(&config)?;
     run_migrations(&db)?;
     let backup = read_backup_with_limit(&from, MAX_BACKUP_RESTORE_BYTES)?;
-    let media_ops = MediaOps::discover(
+    let media_ops = Arc::new(MediaOps::discover(
         config.media.ffmpeg.clone(),
         config.media.ffprobe.clone(),
         config.media.probe_timeout,
         config.media.thumbnail_timeout,
         config.media.transcode_timeout,
-    );
+    ));
+    let processing = processing_slot_from_env(media_ops.clone())?;
     let cancel = AtomicBool::new(false);
     let mut progress = |_: f32, _: &str| {};
     let report = restore_backup(
@@ -492,6 +565,7 @@ fn restore(from: PathBuf, dry_run: bool) -> anyhow::Result<()> {
             thumbnail_dir: &config.media.thumbnail_dir,
             dry_run,
             cancel: &cancel,
+            processing: Some(&processing),
         },
         &mut progress,
     )?;
@@ -691,15 +765,34 @@ async fn serve(
     }
 
     // Bind before the expensive setup so a busy port fails fast and visibly.
+    let http_enabled = !matches!(
+        std::env::var("LOCALREEL_HTTP_SERVICE")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "missing" | "none" | "disabled" | "off" | "0"
+    );
     let requested_port = config.port;
-    let (listener, bound_port) =
-        launch::bind_listener(&config.host, requested_port, config.mode).await?;
+    let (listener, bound_port) = if http_enabled {
+        let (listener, bound_port) =
+            launch::bind_listener(&config.host, requested_port, config.mode).await?;
+        (Some(listener), bound_port)
+    } else {
+        (None, requested_port)
+    };
     config.port = bound_port;
     if bound_port != requested_port {
         println!("Port {requested_port} is busy; using {bound_port} instead.");
     }
     let url = launch::web_url(&config.host, bound_port);
-    launch::print_banner(&config, &url, localreel_kernel::VERSION);
+    if http_enabled {
+        launch::print_banner(&config, &url, localreel_kernel::VERSION);
+    } else {
+        println!(
+            "LocalReel {} host running without the HTTP service (LOCALREEL_HTTP_SERVICE=missing).",
+            localreel_kernel::VERSION
+        );
+    }
 
     prune_backup_uploads(&config.data_dir);
     let db = open_database(&config)?;
@@ -743,7 +836,9 @@ async fn serve(
                 // The kind is known from the manifest even if the process never
                 // starts, so a source that points at it can answer
                 // "unavailable" instead of "unknown".
-                storage.declare(manifest.id.clone());
+                if manifest.kind == localreel_plugin::PluginKind::Storage {
+                    storage.declare(manifest.id.clone());
+                }
                 let publisher_keys = plugin
                     .publisher
                     .as_ref()
@@ -813,6 +908,37 @@ async fn serve(
         source_index.clone(),
         events.clone(),
     ));
+    // A service plugin opens the business database and holds the owner lease
+    // as soon as it starts. Only the explicitly selected service plugin may
+    // run; an unselected service plugin (enabled or disabled) is skipped
+    // (never a lease holder alongside the host's local business owner).
+    let selected_business_plugin = std::env::var("LOCALREEL_BUSINESS_PLUGIN")
+        .ok()
+        .and_then(|value| {
+            value
+                .strip_prefix("plugin:")
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|id| !id.is_empty());
+    let skipped_services: Vec<String> = specs
+        .iter()
+        .filter(|spec| {
+            spec.manifest.kind == localreel_plugin::PluginKind::Service
+                && Some(spec.id.as_str()) != selected_business_plugin.as_deref()
+        })
+        .map(|spec| spec.id.clone())
+        .collect();
+    if !skipped_services.is_empty() {
+        specs.retain(|spec| {
+            !(spec.manifest.kind == localreel_plugin::PluginKind::Service
+                && Some(spec.id.as_str()) != selected_business_plugin.as_deref())
+        });
+        warn!(
+            skipped = %skipped_services.join(", "),
+            "service plugin is present in config but not selected by LOCALREEL_BUSINESS_PLUGIN=plugin:<id>; it was not registered and cannot be enabled at runtime"
+        );
+    }
     plugin_failures.extend(plugin_host.start(specs, sink));
     if config.plugin_runtime.strict && !plugin_failures.is_empty() {
         let details: Vec<String> = plugin_failures
@@ -853,8 +979,48 @@ async fn serve(
             }
         });
     }
-    let media = MediaService::with_storage(db.clone(), storage.clone());
-    let accounts = localreel_media::AccountService::new(db.clone());
+    let playback_registry = playback_strategy_registry()?;
+    let scanner_available = scanner_available_from_env();
+    if let Some(provider) = playback_registry.active_provider() {
+        info!(provider, "playback strategy provider selected");
+    } else {
+        warn!("playback strategy provider is missing (feed fails closed)");
+    }
+    let requested_business_plugin = std::env::var("LOCALREEL_BUSINESS_PLUGIN")
+        .ok()
+        .and_then(|value| {
+            value
+                .strip_prefix("plugin:")
+                .map(str::trim)
+                .map(str::to_string)
+        })
+        .filter(|id| !id.trim().is_empty());
+    let initial_business_endpoint = requested_business_plugin
+        .as_deref()
+        .and_then(|id| plugin_host.runtime_endpoint(id))
+        .is_some();
+    let business_endpoint = requested_business_plugin.as_deref().map(|plugin_id| {
+        let host = plugin_host.clone();
+        let plugin_id = plugin_id.to_string();
+        BusinessEndpoint::from_resolver(move || host.runtime_endpoint(&plugin_id))
+    });
+    let mut remote_business_usable = initial_business_endpoint;
+    if requested_business_plugin.is_some() && !initial_business_endpoint {
+        warn!(
+            plugin = ?requested_business_plugin,
+            "business service plugin is not running; account/business capabilities fail closed"
+        );
+    }
+    let mut media = MediaService::with_storage(db.clone(), storage.clone())
+        .with_playback_registry(&playback_registry);
+    if let Some(endpoint) = &business_endpoint {
+        media = media.with_remote_business(endpoint.clone());
+    }
+    let accounts = if let Some(endpoint) = &business_endpoint {
+        localreel_media::AccountService::with_remote(db.clone(), endpoint.clone())
+    } else {
+        localreel_media::AccountService::new(db.clone())
+    };
     if let Ok(removed) = accounts.purge_expired_sessions() {
         if removed > 0 {
             info!(removed, "removed expired sessions");
@@ -906,6 +1072,17 @@ async fn serve(
         println!("  Add ffmpeg.exe next to ffprobe.exe to enable them.");
         println!();
     }
+    // Per-capability report of what was actually verified (probe, thumbnail,
+    // preview, remux, audio/video encoders, HLS, burn-in, tone-map, hwaccel).
+    // The old `ffmpeg not found` / `ffprobe only` lines above are unchanged.
+    let media_backends = localreel_media::backends::MediaBackends::from_media_ops(&media_ops);
+    media_diagnostics::emit_capability_report(&media_backends, |line| println!("{line}"));
+    let processing_slot = processing_slot_from_env(media_ops.clone())?;
+    if let Some(provider) = processing_slot.active_provider() {
+        info!(provider, "media processing provider selected");
+    } else {
+        warn!("media processing provider is missing; processing is disabled");
+    }
 
     // Kernel workers are generic; the media crate registers the domain handlers.
     let mut registry = JobRegistry::new();
@@ -915,7 +1092,7 @@ async fn serve(
         "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
         host => host.to_string(),
     };
-    localreel_media::MediaJobs::with_storage(
+    let mut media_jobs = localreel_media::MediaJobs::with_storage(
         db.clone(),
         media_ops.clone(),
         config.media.thumbnail_dir.clone(),
@@ -930,7 +1107,11 @@ async fn serve(
         config.media.preview_min_secs as f64,
     )
     .with_metadata(metadata_provider.clone(), config.media.poster_dir.clone())
-    .register(&mut registry);
+    .with_processing_slot(processing_slot.clone());
+    if !scanner_available {
+        media_jobs = media_jobs.with_scanner(None);
+    }
+    media_jobs.register(&mut registry);
     let registry = Arc::new(registry);
     let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -1107,7 +1288,7 @@ async fn serve(
         println!("  Tray:    not available on this platform or in server mode");
     }
 
-    let state = AppState::new(localreel_api::state::AppStateParts {
+    let mut state = AppState::new(localreel_api::state::AppStateParts {
         config,
         db,
         events: events.clone(),
@@ -1120,11 +1301,32 @@ async fn serve(
         metadata_provider: metadata_provider.as_ref().map(|p| p.name().to_string()),
         ffmpeg_capability,
         hwaccel,
+        media_backends,
+        processing: Some(processing_slot.clone()),
     });
-    let app = localreel_api::router(state.clone());
-
+    if let Some(endpoint) = &business_endpoint {
+        if let Some(inner) = Arc::get_mut(&mut state) {
+            inner.history =
+                localreel_media::HistoryService::with_remote(inner.db.clone(), endpoint.clone());
+        } else {
+            remote_business_usable = false;
+            warn!("cannot attach the remote history owner to the freshly built AppState");
+        }
+    }
+    if requested_business_plugin.is_some() && !remote_business_usable {
+        let mut capabilities = state
+            .capabilities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        capabilities.account = false;
+        capabilities.business = false;
+        capabilities.user_state = false;
+        capabilities.history = false;
+        capabilities.share = false;
+    }
     // Subscribe to every enabled local source before the first request can
     // change one. Unwatchable sources are logged and reported, never fatal.
+    state.watchers.set_scanner_available(scanner_available);
     state.refresh_watchers();
     let watcher_status = state.watchers.status();
     if watcher_status.enabled {
@@ -1143,12 +1345,16 @@ async fn serve(
         info!("filesystem watching is disabled (LOCALREEL_WATCH=0)");
     }
 
-    info!("LocalReel listening on {url}");
+    if http_enabled {
+        info!("LocalReel listening on {url}");
+    } else {
+        info!("HTTP service disabled; host management and local direct access remain available");
+    }
     events.publish(Event::ServerStarted {
         version: localreel_kernel::VERSION.to_string(),
     });
 
-    if open_ui {
+    if open_ui && http_enabled {
         let url = url.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1167,14 +1373,8 @@ async fn serve(
             std::future::pending::<()>().await;
         }
     };
-    // Connect info carries the peer address to the login rate limiter.
-    let draining = state.draining.clone();
-    let mut drain_started = state.draining.subscribe();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let (host_stop_tx, mut host_stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
         tokio::select! {
             _ = wait_for_ctrl_c() => {}
             _ = wait_for_terminate() => {
@@ -1185,16 +1385,196 @@ async fn serve(
                 info!("shutdown requested from the admin page");
             }
         }
-        shutdown_signal.store(true, Ordering::SeqCst);
-        draining.send_replace(true);
+        let _ = host_stop_tx.send(true);
     });
-    tokio::select! {
-        result = std::future::IntoFuture::into_future(server) => result?,
-        _ = async {
-            let _ = drain_started.wait_for(|stopping| *stopping).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        } => tracing::warn!("HTTP drain deadline reached; proceeding with shutdown"),
+
+    // HTTP is an independent runtime service. The host stays alive while it is
+    // stopped; a DB-free `localreel-host-manage http` command writes the
+    // control file, which this loop polls without depending on HTTP or SQLite.
+    let control_path = state.config.data_dir.join("http-service.control");
+    let result_path = state.config.data_dir.join("http-service.result");
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let control_task_path = control_path.clone();
+    let control_task = tokio::spawn(async move {
+        // A command left by an earlier host process is not for this run.
+        let mut seen = tokio::fs::read_to_string(&control_task_path)
+            .await
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        loop {
+            if let Ok(text) = tokio::fs::read_to_string(&control_task_path).await {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let id = value
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if !id.is_empty() && id != seen {
+                        seen = id;
+                        let _ = control_tx.send(value);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    let write_http_result = |id: &str,
+                             ok: bool,
+                             action: &str,
+                             state: &str,
+                             port: Option<u16>,
+                             error: Option<String>| {
+        let value = serde_json::json!({
+            "id": id,
+            "ok": ok,
+            "action": action,
+            "state": state,
+            "port": port,
+            "error": error,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&value) {
+            let temp = result_path.with_extension("tmp");
+            let _ = std::fs::write(&temp, bytes);
+            let _ = std::fs::rename(&temp, &result_path);
+        }
+    };
+
+    let mut listener = listener;
+    'http: loop {
+        if let Some(active_listener) = listener.take() {
+            let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+            let app = localreel_api::router(state.clone());
+            let server = std::future::IntoFuture::into_future(
+                axum::serve(
+                    active_listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.changed().await;
+                }),
+            );
+            tokio::pin!(server);
+            loop {
+                tokio::select! {
+                    result = &mut server => {
+                        if let Err(error) = result {
+                            error!(%error, "HTTP service ended unexpectedly");
+                        }
+                        listener = None;
+                        break;
+                    }
+                    Some(command) = control_rx.recv() => {
+                        let id = command.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+                        let action = command.get("action").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+                        let requested_port = command.get("port").and_then(serde_json::Value::as_u64).map(|p| p as u16);
+                        if requested_port.is_some_and(|port| port != state.config.port) {
+                            write_http_result(&id, false, &action, "running", None, Some("runtime port changes are not supported; update config and restart the host".into()));
+                            continue;
+                        }
+                        match action.as_str() {
+                            "stop" => {
+                                let _ = stop_tx.send(true);
+                                tokio::select! {
+                                    _ = &mut server => {}
+                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                                        warn!("HTTP drain deadline reached; stopping listener");
+                                    }
+                                }
+                                write_http_result(&id, true, &action, "stopped", None, None);
+                                listener = None;
+                                break;
+                            }
+                            "start" => {
+                                write_http_result(&id, false, &action, "running", None, Some("HTTP service is already running".into()));
+                            }
+                            "rebind" | "restart" => {
+                                let port = state.config.port;
+                                let _ = stop_tx.send(true);
+                                tokio::select! {
+                                    _ = &mut server => {}
+                                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                                        warn!("HTTP drain deadline reached before rebind");
+                                    }
+                                }
+                                match tokio::net::TcpListener::bind(format!("{}:{port}", state.config.host)).await {
+                                    Ok(bound) => {
+                                        let actual = bound.local_addr().ok().map(|address| address.port());
+                                        listener = Some(bound);
+                                        write_http_result(&id, true, &action, "running", actual, None);
+                                    }
+                                    Err(error) => {
+                                        listener = None;
+                                        write_http_result(&id, false, &action, "stopped", None, Some(format!("cannot bind HTTP port {port}: {error}")));
+                                    }
+                                }
+                                break;
+                            }
+                            other => {
+                                write_http_result(&id, false, other, "running", None, Some("unknown HTTP action".into()));
+                            }
+                        }
+                    }
+                    _ = host_stop_rx.changed() => {
+                        let _ = stop_tx.send(true);
+                        tokio::select! {
+                            _ = &mut server => {}
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                                warn!("HTTP drain deadline reached; proceeding with shutdown");
+                            }
+                        }
+                        break 'http;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                Some(command) = control_rx.recv() => {
+                    let id = command.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+                    let action = command.get("action").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+                    let requested_port = command.get("port").and_then(serde_json::Value::as_u64).map(|p| p as u16);
+                    if requested_port.is_some_and(|port| port != state.config.port) {
+                        write_http_result(&id, false, &action, "stopped", None, Some("runtime port changes are not supported; update config and restart the host".into()));
+                        continue;
+                    }
+                    match action.as_str() {
+                        "start" | "rebind" | "restart" => {
+                            let port = state.config.port;
+                            match tokio::net::TcpListener::bind(format!("{}:{port}", state.config.host)).await {
+                                Ok(bound) => {
+                                    let actual = bound.local_addr().ok().map(|address| address.port());
+                                    listener = Some(bound);
+                                    write_http_result(&id, true, &action, "running", actual, None);
+                                }
+                                Err(error) => {
+                                    write_http_result(&id, false, &action, "stopped", None, Some(format!("cannot bind HTTP port {port}: {error}")));
+                                }
+                            }
+                        }
+                        "stop" => {
+                            write_http_result(&id, true, &action, "stopped", None, None);
+                        }
+                        other => {
+                            write_http_result(&id, false, other, "stopped", None, Some("unknown HTTP action".into()));
+                        }
+                    }
+                }
+                _ = host_stop_rx.changed() => {
+                    break 'http;
+                }
+            }
+        }
     }
+    control_task.abort();
+    shutdown_signal.store(true, Ordering::SeqCst);
+    state.draining.send_replace(true);
 
     // Stop the sidecars after the HTTP server stops accepting work, so their
     // in-flight reads are drained rather than cut off mid-stream.

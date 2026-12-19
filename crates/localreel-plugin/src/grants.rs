@@ -1,12 +1,23 @@
 //! Persisted capability grants.
 //!
 //! A manifest *requests* a capability; an administrator *grants* it for one
-//! plugin version. The grant is the durable object the broker will check in
-//! phase 2, and it is what makes "revoke without restarting" possible.
+//! plugin version. The grant is the durable object the broker checks, and it
+//! is what makes "revoke without restarting" possible.
 //!
-//! The store does not execute anything yet. It exists so that the host can
-//! answer "what did we allow, for which version, for how long, and who allowed
-//! it" before a broker starts enforcing the answer.
+//! # Legacy DB store (T18/18a)
+//!
+//! [`GrantStore`] is the pre-T18 database implementation (`plugin_grants`). In
+//! 18a plugin permissions moved to the host-owned file ledger
+//! ([`crate::host_ledger::HostGrantLedger`]); the old table is frozen after a
+//! one-time read-only import and this store remains for old tests and old
+//! `PluginHost::new`/`with_options*` constructors (which unchanged
+//! `localreel-api` and `localreel-server` still call). New hosts use
+//! [`PluginHost::with_host_state`](crate::host::PluginHost::with_host_state),
+//! whose `grants()` returns [`PluginGrants::Ledger`].
+//!
+//! `GrantStore` is intentionally **not** marked `#[deprecated]`: the unchanged
+//! API/server/test call sites are compiled with `clippy -D warnings` in CI, and
+//! the deprecation is documented here.
 
 use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
@@ -16,6 +27,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::capability::{self, CapabilityRequest};
+use crate::host_ledger::HostGrantLedger;
 
 /// One active or historical grant.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -191,18 +203,121 @@ impl GrantStore {
         })
     }
 
-    /// Revoke one grant. Returns whether a row changed.
-    pub fn revoke(&self, plugin_id: &str, plugin_version: &str, capability: &str) -> Result<bool> {
+    /// Revoke a capability for one plugin across every recorded version.
+    ///
+    /// Grants are still issued per version, so an upgraded package must earn
+    /// each new grant again. Revocation is deliberately durable: rolling back
+    /// to an older package must not bring a permission that an administrator
+    /// already withdrew back to life. Explicitly granting the older version
+    /// again remains an administrator decision.
+    pub fn revoke(&self, plugin_id: &str, _plugin_version: &str, capability: &str) -> Result<bool> {
         let at = now_secs();
         self.db.with_write(|connection| {
             let changed = connection.execute(
                 "UPDATE plugin_grants SET revoked_at = ?1
-                 WHERE plugin_id = ?2 AND plugin_version = ?3 AND capability = ?4
+                 WHERE plugin_id = ?2 AND capability = ?3
                    AND revoked_at IS NULL",
-                params![at, plugin_id, plugin_version, capability],
+                params![at, plugin_id, capability],
             )?;
             Ok(changed > 0)
         })
+    }
+}
+
+/// The grant store a [`crate::host::PluginHost`] was built with.
+///
+/// Both variants expose the same method set as the historical `GrantStore`, so
+/// unchanged callers (`state.plugins.grants()?.grant(...)`,
+/// `.is_active(...)`, `.list(Some(id))`, `.active(...)`, `.revoke(...)`) keep
+/// compiling: old constructors produce [`PluginGrants::Db`], the new DB-free
+/// host constructor produces [`PluginGrants::Ledger`].
+#[derive(Clone)]
+pub enum PluginGrants {
+    /// Legacy DB-backed store (`plugin_grants`), kept for old constructors.
+    Db(GrantStore),
+    /// Host-owned file ledger (`<data_dir>/user/grants.json`).
+    Ledger(HostGrantLedger),
+}
+
+impl PluginGrants {
+    pub fn as_db(&self) -> Option<&GrantStore> {
+        match self {
+            Self::Db(store) => Some(store),
+            Self::Ledger(_) => None,
+        }
+    }
+
+    pub fn as_ledger(&self) -> Option<&HostGrantLedger> {
+        match self {
+            Self::Db(_) => None,
+            Self::Ledger(ledger) => Some(ledger),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant(
+        &self,
+        plugin_id: &str,
+        plugin_version: &str,
+        capability: &str,
+        scope: Value,
+        granted_by: Option<i64>,
+        expires_at: Option<i64>,
+    ) -> Result<CapabilityGrant> {
+        match self {
+            Self::Db(store) => store.grant(
+                plugin_id,
+                plugin_version,
+                capability,
+                scope,
+                granted_by,
+                expires_at,
+            ),
+            Self::Ledger(ledger) => ledger.grant(
+                plugin_id,
+                plugin_version,
+                capability,
+                scope,
+                granted_by,
+                expires_at,
+            ),
+        }
+    }
+
+    pub fn list(&self, plugin_id: Option<&str>) -> Result<Vec<CapabilityGrant>> {
+        match self {
+            Self::Db(store) => store.list(plugin_id),
+            Self::Ledger(ledger) => ledger.list(plugin_id),
+        }
+    }
+
+    pub fn active(&self, plugin_id: &str, plugin_version: &str) -> Result<Vec<CapabilityGrant>> {
+        match self {
+            Self::Db(store) => store.active(plugin_id, plugin_version),
+            Self::Ledger(ledger) => ledger.active(plugin_id, plugin_version),
+        }
+    }
+
+    pub fn is_active(
+        &self,
+        plugin_id: &str,
+        plugin_version: &str,
+        capability: &str,
+    ) -> Result<bool> {
+        match self {
+            Self::Db(store) => store.is_active(plugin_id, plugin_version, capability),
+            Self::Ledger(ledger) => ledger.is_active(plugin_id, plugin_version, capability),
+        }
+    }
+
+    /// Revoke a capability across every recorded version. `_plugin_version` is
+    /// kept for signature compatibility with `GrantStore::revoke` (which also
+    /// revokes every recorded version).
+    pub fn revoke(&self, plugin_id: &str, plugin_version: &str, capability: &str) -> Result<bool> {
+        match self {
+            Self::Db(store) => store.revoke(plugin_id, plugin_version, capability),
+            Self::Ledger(ledger) => ledger.revoke(plugin_id, plugin_version, capability),
+        }
     }
 }
 
@@ -290,6 +405,44 @@ mod tests {
         assert_eq!(grant.scope["hosts"][0], "new.local");
         assert!(store.is_active("webdav", "0.1.0", "net.fetch").unwrap());
         assert_eq!(store.list(Some("webdav")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn revocation_survives_rolling_back_to_an_older_version() {
+        let (_dir, store) = setup();
+        for version in ["0.1.0", "0.2.0"] {
+            store
+                .grant(
+                    "webdav",
+                    version,
+                    "net.fetch",
+                    json!({"hosts": ["nas.local"]}),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(store.is_active("webdav", "0.1.0", "net.fetch").unwrap());
+        assert!(store.is_active("webdav", "0.2.0", "net.fetch").unwrap());
+
+        assert!(store.revoke("webdav", "0.2.0", "net.fetch").unwrap());
+        assert!(!store.is_active("webdav", "0.1.0", "net.fetch").unwrap());
+        assert!(!store.is_active("webdav", "0.2.0", "net.fetch").unwrap());
+
+        // An explicit regrant of the older package is a new decision, not a
+        // side effect of installing it.
+        store
+            .grant(
+                "webdav",
+                "0.1.0",
+                "net.fetch",
+                json!({"hosts": ["nas.local"]}),
+                Some(7),
+                None,
+            )
+            .unwrap();
+        assert!(store.is_active("webdav", "0.1.0", "net.fetch").unwrap());
+        assert!(!store.is_active("webdav", "0.2.0", "net.fetch").unwrap());
     }
 
     #[test]

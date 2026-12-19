@@ -1,0 +1,16 @@
+[package]
+name = "localreel-capabilities"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel capability catalog: provider registration, discovery, selection, authorization, dependencies and instance generations"
+publish = false
+
+[dependencies]
+localreel-experience = { path = "../localreel-experience" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

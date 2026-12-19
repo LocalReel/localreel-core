@@ -10,9 +10,11 @@ publish = false
 [dependencies]
 localreel-kernel = { path = "../localreel-kernel" }
 localreel-media = { path = "../localreel-media" }
+localreel-media-processing = { path = "../localreel-media-processing" }
 localreel-update = { path = "../localreel-update" }
 localreel-plugin = { path = "../localreel-plugin" }
 localreel-experience = { path = "../localreel-experience" }
+localreel-package = { path = "../localreel-package" }
 axum.workspace = true
 tower-http.workspace = true
 tokio.workspace = true

@@ -18,6 +18,9 @@ path = "src/desktop.rs"
 [dependencies]
 localreel-kernel = { path = "../localreel-kernel" }
 localreel-media = { path = "../localreel-media" }
+localreel-business-contract = { path = "../localreel-business-contract" }
+localreel-media-processing = { path = "../localreel-media-processing" }
+localreel-media-playback = { path = "../localreel-media-playback" }
 localreel-api = { path = "../localreel-api" }
 localreel-plugin = { path = "../localreel-plugin" }
 axum.workspace = true

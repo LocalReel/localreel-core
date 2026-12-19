@@ -65,6 +65,10 @@ pub struct Manifest {
 pub enum PluginKind {
     /// Adds a storage provider (`Storage` implementation).
     Storage,
+    /// A versioned business service (for example accounts, favorites,
+    /// history or share links) reached through the public
+    /// `localreel-business-contract` RPC endpoint instead of a storage path.
+    Service,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,8 +145,14 @@ impl Manifest {
         if self.version.trim().is_empty()
             || self.version.chars().count() > 32
             || self.version.chars().any(|ch| ch.is_control())
+            || !safe_artifact_segment(&self.version)
         {
-            return Err(PluginError::Manifest("version is invalid".into()));
+            return Err(PluginError::Manifest(
+                "version is invalid: it must be a path-safe segment (letters, digits, '.', '_', \
+                 '+' or '-'; max 32 chars; no '..', separators, leading/trailing '.' or reserved \
+                 device names)"
+                    .into(),
+            ));
         }
         if self
             .description
@@ -285,6 +295,55 @@ fn validate_id(id: &str) -> Result<(), PluginError> {
         ));
     }
     Ok(())
+}
+
+/// Whether `value` is a safe single path segment for a plugin id or version
+/// that the host writes under its install root (`packages/<id>/<version>.lrplug`,
+/// generation directories, sidecars, ...).
+///
+/// Accepted values are non-empty ASCII strings of at most 64 bytes that start
+/// with an ASCII letter or digit and contain only letters, digits, `.`, `_`,
+/// `+` or `-`; they must not contain `..`, end with `.` or name a Windows
+/// reserved device (`CON`, `NUL`, `COM1`, ...). Path separators, `./`, `../`,
+/// drive prefixes, empty segments, whitespace and control characters are
+/// therefore rejected by construction.
+///
+/// This is deliberately stricter than "no control characters": plugin versions
+/// such as `0.1.0+build.7` and `1.0.0-beta.1` remain valid, while anything that
+/// could be interpreted as a directory component or an absolute path is not.
+pub fn safe_artifact_segment(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 || value.trim() != value {
+        return false;
+    }
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-')) {
+        return false;
+    }
+    if value.ends_with('.') || value.contains("..") || is_reserved_windows_name(value) {
+        return false;
+    }
+    true
+}
+
+fn is_reserved_windows_name(value: &str) -> bool {
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or(value)
+        .to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        name if name.len() == 4 && (name.starts_with("COM") || name.starts_with("LPT")) => {
+            matches!(name.as_bytes()[3], b'1'..=b'9')
+        }
+        _ => false,
+    }
 }
 
 pub fn validate_relative_program(program: &str) -> Result<(), PluginError> {
@@ -565,5 +624,78 @@ mod tests {
         let legacy = parsed.legacy_capability_requests();
         assert!(legacy.iter().any(|request| request.name == "fs.read"));
         assert!(legacy.iter().any(|request| request.name == "net.fetch"));
+    }
+
+    #[test]
+    fn artifact_segments_accept_semver_but_reject_path_traversal() {
+        for valid in [
+            "0.1.0",
+            "0.2.0",
+            "1.0.0-beta.1",
+            "0.1.0+build.7",
+            "0.1.0_build",
+            "webdav",
+            "com.webdav-2",
+        ] {
+            assert!(safe_artifact_segment(valid), "{valid:?} should be safe");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "./0.2.0",
+            "../escape",
+            "./../../../escape",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "C:\\evil",
+            "C:evil",
+            "0.2.0.",
+            "0.1..0",
+            "CON",
+            "NUL.txt",
+            "COM1",
+            " leading",
+            "trailing ",
+            "0.1.0\n",
+            "0.1.0\0",
+            "0.1.0 with space",
+        ] {
+            assert!(
+                !safe_artifact_segment(invalid),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_unsafe_versions() {
+        for version in [
+            "./../../../escape",
+            "../escape",
+            "./0.2.0",
+            "a/b",
+            "a\\b",
+            "..",
+            "0.2.0.",
+            "0.1..0",
+        ] {
+            let mut unsafe_manifest = manifest();
+            unsafe_manifest.version = version.into();
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&unsafe_manifest).unwrap()).is_err(),
+                "version {version:?} must be rejected by manifest validation"
+            );
+        }
+
+        for version in ["0.1.0+build.7", "1.0.0-beta.1", "0.1.0_build"] {
+            let mut safe_manifest = manifest();
+            safe_manifest.version = version.into();
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&safe_manifest).unwrap()).is_ok(),
+                "version {version:?} should stay valid"
+            );
+        }
     }
 }

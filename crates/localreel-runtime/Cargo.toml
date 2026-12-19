@@ -1,0 +1,11 @@
+[package]
+name = "localreel-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal embeddable LocalReel host runtime built on Kernway"
+publish = false
+
+[dependencies]
+kernway.workspace = true

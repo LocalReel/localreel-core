@@ -513,6 +513,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8640e34b88f7652208ce9e88b1a37a2ae95227d84abec377ccd3c5cfeb141ed4"
+dependencies = [
+ "rustix",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "fsevent-sys"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -878,6 +888,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -933,8 +947,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "localreel-account"
+version = "0.5.33"
+dependencies = [
+ "argon2",
+ "localreel-business-contract",
+ "localreel-kernel",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "localreel-api"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "axum",
  "base64",
@@ -944,6 +973,8 @@ dependencies = [
  "localreel-experience",
  "localreel-kernel",
  "localreel-media",
+ "localreel-media-processing",
+ "localreel-package",
  "localreel-plugin",
  "localreel-update",
  "mime_guess",
@@ -963,8 +994,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "localreel-business-contract"
+version = "0.5.33"
+dependencies = [
+ "localreel-kernel",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "localreel-business-plugin"
+version = "0.5.33"
+dependencies = [
+ "axum",
+ "fs4",
+ "localreel-account",
+ "localreel-business-contract",
+ "localreel-history",
+ "localreel-kernel",
+ "localreel-media-contract",
+ "localreel-share",
+ "localreel-user-state",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "localreel-capabilities"
+version = "0.5.33"
+dependencies = [
+ "localreel-experience",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "localreel-db"
+version = "0.5.33"
+dependencies = [
+ "localreel-foundation",
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
+name = "localreel-empty-host"
+version = "0.5.33"
+dependencies = [
+ "localreel-runtime",
+ "tempfile",
+]
+
+[[package]]
 name = "localreel-experience"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "serde",
  "serde_json",
@@ -977,32 +1063,91 @@ dependencies = [
 
 [[package]]
 name = "localreel-format"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "localreel-kernel"
-version = "0.5.32"
+name = "localreel-foundation"
+version = "0.5.33"
 dependencies = [
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "localreel-history"
+version = "0.5.33"
+dependencies = [
+ "localreel-business-contract",
+ "localreel-kernel",
+ "localreel-media-library",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "localreel-host-manage"
+version = "0.5.33"
+dependencies = [
+ "clap",
+ "localreel-db",
+ "localreel-jobs",
+ "localreel-kernel",
+ "localreel-media",
+ "localreel-media-processing",
+ "localreel-plugin",
+ "localreel-storage-local",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "localreel-jobs"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "localreel-kernel"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "localreel-jobs",
+ "localreel-storage-local",
+ "serde",
+ "serde_json",
+ "tempfile",
  "toml 0.8.23",
  "toml_edit",
  "tracing",
- "uuid",
- "walkdir",
 ]
 
 [[package]]
 name = "localreel-lifecycle"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "clap",
  "localreel-update",
@@ -1014,15 +1159,28 @@ dependencies = [
  "thiserror",
  "uuid",
  "windows-sys 0.59.0",
+ "winresource",
 ]
 
 [[package]]
 name = "localreel-media"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "argon2",
+ "fs4",
+ "localreel-account",
+ "localreel-business-contract",
+ "localreel-capabilities",
  "localreel-format",
+ "localreel-history",
  "localreel-kernel",
+ "localreel-media-contract",
+ "localreel-media-library",
+ "localreel-media-playback",
+ "localreel-media-processing",
+ "localreel-media-scanner",
+ "localreel-share",
+ "localreel-user-state",
  "notify",
  "regex",
  "rusqlite",
@@ -1038,14 +1196,133 @@ dependencies = [
 ]
 
 [[package]]
+name = "localreel-media-18c-harness"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "localreel-kernel",
+ "localreel-media",
+ "localreel-media-contract",
+ "localreel-media-harness",
+ "localreel-media-library",
+ "localreel-media-playback",
+ "localreel-media-processing",
+ "localreel-storage-local",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "localreel-media-contract"
+version = "0.5.33"
+dependencies = [
+ "localreel-format",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "localreel-media-harness"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "localreel-jobs",
+ "localreel-kernel",
+ "localreel-media",
+ "localreel-media-contract",
+ "localreel-media-library",
+ "localreel-media-scanner",
+ "localreel-storage-local",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "localreel-media-library"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "localreel-media-contract",
+ "localreel-media-playback",
+ "localreel-storage-local",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "localreel-media-playback"
+version = "0.5.33"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "localreel-media-processing"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "localreel-media-contract",
+ "localreel-media-library",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "localreel-media-scanner"
+version = "0.5.33"
+dependencies = [
+ "localreel-db",
+ "localreel-foundation",
+ "localreel-media-contract",
+ "localreel-media-library",
+ "localreel-storage-local",
+ "rusqlite",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "localreel-package"
+version = "0.5.33"
+dependencies = [
+ "ed25519-dalek",
+ "localreel-experience",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
 name = "localreel-plugin"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "fs4",
  "getrandom 0.2.17",
  "libc",
+ "localreel-capabilities",
  "localreel-kernel",
+ "localreel-media",
+ "localreel-plugin-sdk",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1062,12 +1339,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "localreel-plugin-sdk"
+version = "0.5.33"
+dependencies = [
+ "base64",
+ "localreel-media-contract",
+ "serde_json",
+]
+
+[[package]]
 name = "localreel-plugin-webdav"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "base64",
  "httpdate",
- "localreel-plugin",
+ "localreel-plugin-sdk",
  "serde",
  "serde_json",
  "thiserror",
@@ -1076,16 +1362,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "localreel-resource-bridge"
+version = "0.5.33"
+dependencies = [
+ "localreel-kernel",
+ "localreel-runtime",
+ "tempfile",
+]
+
+[[package]]
+name = "localreel-resource-std"
+version = "0.5.33"
+dependencies = [
+ "localreel-runtime",
+ "tempfile",
+]
+
+[[package]]
+name = "localreel-runtime"
+version = "0.5.33"
+dependencies = [
+ "kernway",
+]
+
+[[package]]
 name = "localreel-server"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
  "libc",
  "localreel-api",
+ "localreel-business-contract",
  "localreel-kernel",
  "localreel-media",
+ "localreel-media-playback",
+ "localreel-media-processing",
  "localreel-plugin",
  "serde_json",
  "tempfile",
@@ -1097,8 +1410,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "localreel-share"
+version = "0.5.33"
+dependencies = [
+ "localreel-business-contract",
+ "localreel-kernel",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "localreel-storage-local"
+version = "0.5.33"
+dependencies = [
+ "localreel-foundation",
+ "serde",
+ "tempfile",
+ "walkdir",
+]
+
+[[package]]
 name = "localreel-update"
-version = "0.5.32"
+version = "0.5.33"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -1107,6 +1442,17 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ureq",
+]
+
+[[package]]
+name = "localreel-user-state"
+version = "0.5.33"
+dependencies = [
+ "localreel-business-contract",
+ "localreel-kernel",
+ "localreel-media-contract",
+ "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

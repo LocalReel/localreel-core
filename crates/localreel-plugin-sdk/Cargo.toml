@@ -1,0 +1,13 @@
+[package]
+name = "localreel-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Plugin-author SDK for the LocalReel sidecar plugin protocol"
+publish = false
+
+[dependencies]
+base64.workspace = true
+localreel-media-contract = { path = "../localreel-media-contract" }
+serde_json.workspace = true

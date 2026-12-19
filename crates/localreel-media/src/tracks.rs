@@ -1,41 +1,6 @@
-//! Track helpers: language normalization and default-track selection.
+//! Track language helpers re-exported from the 18c processing owner.
 
-/// Map the language tags real containers carry onto ISO 639-1 when possible.
-///
-/// ffprobe reports whatever the muxer stored: `chi`, `zho`, `zh-CN`, `und`. The
-/// player wants something it can show and compare, so the common cases are
-/// normalized and anything unknown is passed through lowercased.
-pub fn normalize_language(raw: &str) -> Option<String> {
-    let value = raw.trim().to_ascii_lowercase();
-    if value.is_empty() || value == "und" || value == "unknown" {
-        return None;
-    }
-    let normalized = match value.as_str() {
-        // ISO 639-2 bibliographic codes real muxers write.
-        "chi" | "zho" | "zh" | "zh-cn" | "zh-hans" | "chs" | "cmn" => "zh",
-        "cht" | "zh-tw" | "zh-hk" | "zh-hant" => "zh-Hant",
-        "eng" | "en" | "en-us" | "en-gb" => "en",
-        "jpn" | "ja" | "jp" => "ja",
-        "kor" | "ko" => "ko",
-        "fre" | "fra" | "fr" => "fr",
-        "ger" | "deu" | "de" => "de",
-        "spa" | "es" => "es",
-        "ita" | "it" => "it",
-        "rus" | "ru" => "ru",
-        "por" | "pt" | "pt-br" => "pt",
-        "hin" | "hi" => "hi",
-        "ara" | "ar" => "ar",
-        "tha" | "th" => "th",
-        "vie" | "vi" => "vi",
-        other => return Some(other.to_string()),
-    };
-    Some(normalized.to_string())
-}
-
-/// Whether `language` is a Chinese tag, used to pick a sensible default.
-pub fn is_chinese(language: Option<&str>) -> bool {
-    matches!(language, Some(tag) if tag.starts_with("zh"))
-}
+pub use localreel_media_processing::{is_chinese, normalize_language};
 
 #[cfg(test)]
 mod tests {

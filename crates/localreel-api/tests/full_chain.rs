@@ -155,6 +155,10 @@ async fn full_chain(app_container: bool) {
         metadata_provider: None,
         ffmpeg_capability: localreel_kernel::media_ops::FfmpegCapability::Missing,
         hwaccel: localreel_kernel::media_ops::HwAccel::None,
+        media_backends: localreel_media::backends::MediaBackends::from_ffmpeg_capability(
+            localreel_kernel::media_ops::FfmpegCapability::Missing,
+        ),
+        processing: None,
     });
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

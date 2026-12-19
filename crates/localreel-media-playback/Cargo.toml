@@ -1,0 +1,14 @@
+[package]
+name = "localreel-media-playback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel pure playback policy: mode selection and the versioned strategy seam"
+publish = false
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

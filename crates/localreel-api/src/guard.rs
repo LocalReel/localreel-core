@@ -214,7 +214,7 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
-fn is_loopback_authority(value: &str) -> bool {
+pub(crate) fn is_loopback_authority(value: &str) -> bool {
     let Ok(authority) = value.parse::<Authority>() else {
         return false;
     };

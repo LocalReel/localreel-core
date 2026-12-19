@@ -12,7 +12,7 @@ fn main() {
         eprintln!("webdav plugin configuration error: {error}");
         std::process::exit(1);
     });
-    if let Err(error) = localreel_plugin::server::run(Box::new(handler)) {
+    if let Err(error) = localreel_plugin_sdk::run(Box::new(handler)) {
         eprintln!("webdav plugin server failed: {error}");
         std::process::exit(1);
     }

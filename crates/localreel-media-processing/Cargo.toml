@@ -1,0 +1,20 @@
+[package]
+name = "localreel-media-processing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel media processing owner: media_variants/media_tracks, DerivedStatePort, variant provenance and cache maintenance"
+publish = false
+
+[dependencies]
+localreel-db = { path = "../localreel-db" }
+localreel-foundation = { path = "../localreel-foundation" }
+localreel-media-contract = { path = "../localreel-media-contract" }
+localreel-media-library = { path = "../localreel-media-library" }
+rusqlite.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

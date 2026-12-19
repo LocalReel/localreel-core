@@ -45,6 +45,18 @@ pub struct AppState {
     pub ffmpeg_capability: localreel_kernel::media_ops::FfmpegCapability,
     /// Resolved hardware acceleration: `none` when no encoder is usable.
     pub hwaccel: localreel_kernel::media_ops::HwAccel,
+    /// Verified media processing backend capabilities (T08). Playback
+    /// negotiation feeds these into `decide_playback` and validates targets
+    /// with `check_target` before queueing work.
+    pub media_backends: localreel_media::backends::MediaBackends,
+    /// Single live processing-provider slot shared with the job handlers.
+    /// Routes consult this for capability/target checks and preview rebuilds;
+    /// replacing/disabling updates the same slot the handlers execute through.
+    pub processing: Arc<localreel_media::MediaProcessingSlot>,
+    /// Optional account/user-state/history/share/business capabilities. The
+    /// server assembly derives these from explicit env switches; tests default
+    /// to all present and may flip them through this lock.
+    pub capabilities: crate::capabilities::CapabilitySlot,
     pub started_at: i64,
     /// Signalled by the admin shutdown endpoint and the tray icon; the server
     /// selects on it together with Ctrl+C.
@@ -77,6 +89,11 @@ pub struct AppStateParts {
     pub metadata_provider: Option<String>,
     pub ffmpeg_capability: localreel_kernel::media_ops::FfmpegCapability,
     pub hwaccel: localreel_kernel::media_ops::HwAccel,
+    pub media_backends: localreel_media::backends::MediaBackends,
+    /// Optional explicit live slot from the server assembly. Tests/older
+    /// assemblies that only know `media_backends` get a capability-only slot
+    /// derived from that snapshot.
+    pub processing: Option<Arc<localreel_media::MediaProcessingSlot>>,
 }
 
 impl AppState {
@@ -94,7 +111,14 @@ impl AppState {
             metadata_provider,
             ffmpeg_capability,
             hwaccel,
+            media_backends,
+            processing,
         } = parts;
+        let processing = processing.unwrap_or_else(|| {
+            Arc::new(localreel_media::MediaProcessingSlot::from_backends(
+                media_backends.clone(),
+            ))
+        });
         let watchers = Arc::new(localreel_media::WatcherManager::new(
             media.clone(),
             jobs.clone(),
@@ -122,6 +146,11 @@ impl AppState {
             metadata_provider,
             ffmpeg_capability,
             hwaccel,
+            media_backends,
+            processing,
+            capabilities: Arc::new(std::sync::RwLock::new(
+                crate::capabilities::ApiCapabilities::from_env(),
+            )),
             started_at: now_secs(),
             shutdown: Arc::new(tokio::sync::Notify::new()),
             draining: tokio::sync::watch::channel(false).0,

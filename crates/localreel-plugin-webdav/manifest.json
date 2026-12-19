@@ -1,0 +1,10 @@
+{
+  "id": "webdav",
+  "name": "WebDAV storage",
+  "version": "0.1.0",
+  "api_version": "localreel.plugin/v1",
+  "kind": "storage",
+  "entry": { "program": "bin/webdav-plugin.exe", "args": [] },
+  "permissions": ["network"],
+  "description": "Read-only WebDAV storage provider: maps PROPFIND/GET against a base collection to stat/list/read."
+}

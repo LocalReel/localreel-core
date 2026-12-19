@@ -17,6 +17,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use localreel_kernel::error::KernelError;
 use localreel_media::{CurrentUser, Role, User, UserPatch};
 
 use crate::error::ApiError;
@@ -494,6 +495,30 @@ pub async fn authenticate(
     if is_public_path(&path) {
         return next.run(request).await;
     }
+    // Host management is deliberately independent of the optional account
+    // implementation: with the account capability removed, a loopback caller
+    // (the outer loopback_guard already rejected remote callers) can still
+    // install/enable/disable plugins. The synthetic identity has no session and
+    // is never attached to business routes, which the capability gate refuses.
+    let account_available = state
+        .capabilities
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .account;
+    let management_channel = crate::capabilities::is_host_management_path(&path)
+        && local_management_channel(&state, &request);
+    if !account_available && crate::capabilities::is_host_management_path(&path) {
+        if !management_channel {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "host_management_local_only",
+                "host management without the account capability requires a loopback peer and loopback Host",
+            )
+            .into_response();
+        }
+        request.extensions_mut().insert(synthetic_host_admin());
+        return next.run(request).await;
+    }
 
     if !state.config.auth.require_sign_in {
         match owner_identity(&state) {
@@ -501,7 +526,13 @@ pub async fn authenticate(
                 request.extensions_mut().insert(current);
                 return next.run(request).await;
             }
-            Err(error) => return ApiError::from(error).into_response(),
+            Err(error) => {
+                if management_channel && account_runtime_unavailable(&error) {
+                    request.extensions_mut().insert(synthetic_host_admin());
+                    return next.run(request).await;
+                }
+                return ApiError::from(error).into_response();
+            }
         }
     }
 
@@ -512,17 +543,40 @@ pub async fn authenticate(
                 return next.run(request).await;
             }
             Ok(None) => return unauthorized("this device token is invalid or expired"),
-            Err(error) => return ApiError::from(error).into_response(),
+            Err(error) => {
+                if management_channel && account_runtime_unavailable(&error) {
+                    request.extensions_mut().insert(synthetic_host_admin());
+                    return next.run(request).await;
+                }
+                return ApiError::from(error).into_response();
+            }
         }
     }
 
     let Some(token) = cookie(request.headers(), SESSION_COOKIE) else {
+        if management_channel {
+            // A stopped remote account owner cannot verify a session; expose
+            // only the local management channel so the operator can re-enable
+            // the service through the same HTTP surface.
+            if let Err(error) = state.accounts.setup_required() {
+                if account_runtime_unavailable(&error) {
+                    request.extensions_mut().insert(synthetic_host_admin());
+                    return next.run(request).await;
+                }
+            }
+        }
         return unauthorized("sign in to continue");
     };
     let current = match state.accounts.session(&token) {
         Ok(Some(current)) => current,
         Ok(None) => return unauthorized("your session has expired; sign in again"),
-        Err(error) => return ApiError::from(error).into_response(),
+        Err(error) => {
+            if management_channel && account_runtime_unavailable(&error) {
+                request.extensions_mut().insert(synthetic_host_admin());
+                return next.run(request).await;
+            }
+            return ApiError::from(error).into_response();
+        }
     };
 
     let method = request.method().clone();
@@ -544,6 +598,57 @@ pub async fn authenticate(
 
     request.extensions_mut().insert(current);
     next.run(request).await
+}
+
+fn local_management_channel(state: &AppState, request: &Request) -> bool {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|connect| connect.0.ip());
+    local_host_management_allowed(state.config.allow_remote, host, peer)
+}
+
+fn account_runtime_unavailable(error: &KernelError) -> bool {
+    matches!(error, KernelError::StorageUnavailable(_))
+}
+
+fn synthetic_host_admin() -> CurrentUser {
+    CurrentUser {
+        user: User {
+            id: 0,
+            username: "local-host".to_string(),
+            role: Role::Admin,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            last_login_at: None,
+        },
+        csrf: String::new(),
+    }
+}
+
+/// The synthetic host administrator is a strictly local maintenance channel.
+/// A loopback `Host` alone is forgeable once LAN access is allowed, so the
+/// actual peer address must also be loopback whenever connect info is present.
+/// In-process/test services have no peer address; they may use the channel only
+/// while remote access is disabled, never as an `allow_remote` fallback.
+pub(crate) fn local_host_management_allowed(
+    allow_remote: bool,
+    host: Option<&str>,
+    peer: Option<IpAddr>,
+) -> bool {
+    let host_loopback = host.is_some_and(crate::guard::is_loopback_authority);
+    if !host_loopback {
+        return false;
+    }
+    match peer {
+        Some(address) => address.is_loopback(),
+        None => !allow_remote,
+    }
 }
 
 /// Reject non-administrators from the admin route group.
@@ -789,5 +894,36 @@ mod tests {
         assert!(limiter.check(ip).is_err());
         limiter.clear(ip);
         assert!(limiter.check(ip).is_ok());
+    }
+
+    #[test]
+    fn synthetic_host_management_requires_loopback_peer_and_host() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        assert!(local_host_management_allowed(
+            true,
+            Some("127.0.0.1:3101"),
+            Some(loopback)
+        ));
+        assert!(!local_host_management_allowed(
+            true,
+            Some("127.0.0.1:3101"),
+            Some(lan)
+        ));
+        assert!(!local_host_management_allowed(
+            true,
+            Some("nas.local:3101"),
+            Some(loopback)
+        ));
+        assert!(!local_host_management_allowed(
+            true,
+            Some("127.0.0.1:3101"),
+            None
+        ));
+        assert!(local_host_management_allowed(
+            false,
+            Some("127.0.0.1:3101"),
+            None
+        ));
     }
 }

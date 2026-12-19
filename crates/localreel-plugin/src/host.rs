@@ -41,7 +41,8 @@ use crate::capability::{
 use crate::catalog::CatalogDraftStore;
 use crate::fs_broker::{self, FsRequest};
 use crate::gate::Gate;
-use crate::grants::{CapabilityGrant, GrantStore};
+use crate::grants::{CapabilityGrant, GrantStore, PluginGrants};
+use crate::host_ledger::HostGrantLedger;
 use crate::limits::PluginLimits;
 use crate::manifest::{Manifest, PERMISSION_NETWORK};
 use crate::package::inspect;
@@ -72,6 +73,82 @@ pub struct CapabilityReport {
     pub catalog: Vec<CapabilityDescriptor>,
     pub forbidden: Vec<String>,
 }
+
+/// Optional database-backed host features.
+///
+/// Since T18/18a a [`PluginHost`] can be built without a `Database`
+/// ([`PluginHost::with_host_state`]). Package directory management, lifecycle
+/// (start/restart/enable/disable/remove/shutdown), status, capability reports,
+/// grant/revoke through the host file ledger, signature/trust checks and local
+/// host management do **not** depend on a database, an account or HTTP. These
+/// features do; without a database they are reported unavailable by
+/// [`PluginHost::feature_availability`] and the corresponding APIs fail or
+/// no-op when unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostFeature {
+    /// `plugin_audit`: lifecycle/capability audit recording, listing, pruning.
+    Audit,
+    /// `plugin_secrets`: encrypted host-held credentials.
+    Secrets,
+    /// `plugin_catalog_drafts`: catalog draft writes.
+    CatalogDrafts,
+    /// `plugin_collections` (+ items): catalog collection writes.
+    Collections,
+    /// `plugin_schedules`: plugin-requested periodic runs.
+    Schedules,
+    /// `plugin_blobs`: plugin-private blob storage.
+    Blobs,
+    /// `plugin_package_verifications` / anchors: verification chain.
+    Verifications,
+}
+
+impl HostFeature {
+    pub const ALL: &'static [HostFeature] = &[
+        HostFeature::Audit,
+        HostFeature::Secrets,
+        HostFeature::CatalogDrafts,
+        HostFeature::Collections,
+        HostFeature::Schedules,
+        HostFeature::Blobs,
+        HostFeature::Verifications,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostFeature::Audit => "audit",
+            HostFeature::Secrets => "secrets",
+            HostFeature::CatalogDrafts => "catalog_drafts",
+            HostFeature::Collections => "collections",
+            HostFeature::Schedules => "schedules",
+            HostFeature::Blobs => "blobs",
+            HostFeature::Verifications => "verifications",
+        }
+    }
+}
+
+/// One unavailable optional feature and the reason the host reports.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnavailableFeature {
+    pub feature: &'static str,
+    pub reason: &'static str,
+}
+
+/// Result of [`PluginHost::feature_availability`]: which optional stores are
+/// wired and which degrade because the host was built without a database.
+#[derive(Debug, Clone, Serialize)]
+pub struct FeatureAvailability {
+    /// Whether a `Database` was supplied to this host.
+    pub database: bool,
+    /// Where capability grants come from: `"ledger"` (host file) or `"database"`
+    /// (legacy constructor).
+    pub grants_source: &'static str,
+    pub available: Vec<&'static str>,
+    pub unavailable: Vec<UnavailableFeature>,
+}
+
+const NO_DATABASE_REASON: &str =
+    "host was constructed without a database; DB-backed optional store is unavailable";
 
 fn requested_capabilities(manifest: &Manifest) -> Vec<RequestedCapability> {
     let mut requested = Vec::new();
@@ -260,7 +337,7 @@ impl PluginSpec {
 }
 
 /// One plugin that could not be started, for `strict` mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PluginFailure {
     pub id: String,
     pub error: String,
@@ -271,6 +348,18 @@ pub struct PluginFailure {
 pub(crate) enum Desired {
     Running,
     Stopped,
+}
+
+/// The last usable generation kept alive while a replacement is being tried.
+///
+/// It is still tracked by the entry so `disable`, `restart`, `remove` and
+/// host shutdown close its gate and terminate its process even when a caller
+/// still holds the old provider handle. Once the replacement starts, the
+/// supervisor stops this generation before reporting success.
+pub(crate) struct PreviousRuntime {
+    pub(crate) runtime: Arc<PluginRuntime>,
+    pub(crate) gate: Option<Arc<Gate>>,
+    pub(crate) install_dir: Option<std::path::PathBuf>,
 }
 
 pub(crate) struct Entry {
@@ -290,6 +379,8 @@ pub(crate) struct Entry {
     pub(crate) last_probe: Option<Instant>,
     pub(crate) runtime: Option<Arc<PluginRuntime>>,
     pub(crate) gate: Option<Arc<Gate>>,
+    pub(crate) previous: Option<PreviousRuntime>,
+    pub(crate) install_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -301,7 +392,7 @@ pub(crate) struct Inner {
 pub(crate) struct Shared {
     pub(crate) inner: RwLock<Inner>,
     pub(crate) audit: Option<AuditLog>,
-    pub(crate) grants: Option<GrantStore>,
+    pub(crate) grants: Option<PluginGrants>,
     pub(crate) secrets: Option<SecretStore>,
     pub(crate) catalog: Option<CatalogDraftStore>,
     pub(crate) schedules: Option<ScheduleStore>,
@@ -313,7 +404,9 @@ pub(crate) struct Shared {
     pub(crate) host_url: RwLock<Option<String>>,
     /// Fixed-window call counts for capabilities that declare a rate.
     pub(crate) rates: Mutex<HashMap<String, RateWindow>>,
-    /// `<data>/plugins`; each generation installs under `<id>/<version>`.
+    /// `<data>/plugins`; each generation installs under
+    /// `<id>/<version>/g<generation>` so a running executable is never
+    /// overwritten by a reinstall, rollback or provider handover.
     pub(crate) install_root: PathBuf,
     pub(crate) stop_timeout: Duration,
 }
@@ -409,7 +502,7 @@ impl PluginHost {
     pub fn new(db: Database) -> Self {
         Self::build(
             Some(AuditLog::new(db.clone())),
-            Some(GrantStore::new(db.clone())),
+            Some(PluginGrants::Db(GrantStore::new(db.clone()))),
             Some(SecretStore::new(db.clone())),
             Some(CatalogDraftStore::new(db.clone())),
             Some(ScheduleStore::new(db.clone())),
@@ -445,7 +538,7 @@ impl PluginHost {
         };
         Self::build(
             Some(AuditLog::new(db.clone())),
-            Some(GrantStore::new(db.clone())),
+            Some(PluginGrants::Db(GrantStore::new(db.clone()))),
             Some(SecretStore::new(db.clone())),
             Some(CatalogDraftStore::new(db.clone())),
             Some(ScheduleStore::new(db.clone())),
@@ -457,10 +550,79 @@ impl PluginHost {
         )
     }
 
+    /// Build a host around the host-owned file ledger and an **optional**
+    /// database.
+    ///
+    /// * `db = None`: no database file is opened or created and no migration is
+    ///   run. Package directory management, lifecycle (`start`/`restart`/
+    ///   `set_enabled`/`remove`/`shutdown`), status/descriptors, capability
+    ///   reports, grant/revoke through `grants` (the file ledger), package
+    ///   signature/trust checks and local host management all work. The
+    ///   DB-backed optional stores (audit, secrets, catalog drafts/collections,
+    ///   schedules, blobs, verifications) are absent: reads through
+    ///   `audit()`/`secrets()`/... return `None`, capability broker calls fail
+    ///   with an explicit "capability audit is unavailable" error, store-gated
+    ///   calls fail with "the ... store is unavailable", and
+    ///   `run_due_schedules` is a no-op returning `Ok(0)`.
+    /// * `db = Some(db)`: the optional stores are wired as before, except that
+    ///   grants still come from the file ledger (`plugin_grants` is never read
+    ///   or written by this host).
+    ///
+    /// `verification_key_path` controls where the verification anchor key is
+    /// read/created when a database is supplied; `None` derives
+    /// `<parent of install_root>/plugin-verification.key` exactly like the old
+    /// constructor.
+    pub fn with_host_state(
+        install_root: PathBuf,
+        stop_timeout: Duration,
+        limits: PluginLimits,
+        grants: HostGrantLedger,
+        db: Option<Database>,
+        verification_key_path: Option<PathBuf>,
+    ) -> Self {
+        let mut audit = None;
+        let mut secrets = None;
+        let mut catalog = None;
+        let mut schedules = None;
+        let mut blobs = None;
+        let mut verifications = None;
+        if let Some(db) = db {
+            audit = Some(AuditLog::new(db.clone()));
+            secrets = Some(SecretStore::new(db.clone()));
+            catalog = Some(CatalogDraftStore::new(db.clone()));
+            schedules = Some(ScheduleStore::new(db.clone()));
+            blobs = Some(BlobStore::new(db.clone()));
+            let key_path = verification_key_path.or_else(|| {
+                install_root
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| dir.join("plugin-verification.key"))
+            });
+            let store = match key_path {
+                Some(path) => VerificationStore::with_anchor(db.clone(), &path)
+                    .unwrap_or_else(|_| VerificationStore::new(db.clone())),
+                None => VerificationStore::new(db.clone()),
+            };
+            verifications = Some(store);
+        }
+        Self::build(
+            audit,
+            Some(PluginGrants::Ledger(grants)),
+            secrets,
+            catalog,
+            schedules,
+            blobs,
+            verifications,
+            limits,
+            install_root,
+            stop_timeout,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         audit: Option<AuditLog>,
-        grants: Option<GrantStore>,
+        grants: Option<PluginGrants>,
         secrets: Option<SecretStore>,
         catalog: Option<CatalogDraftStore>,
         schedules: Option<ScheduleStore>,
@@ -495,8 +657,64 @@ impl PluginHost {
         self.shared.audit.as_ref()
     }
 
-    pub fn grants(&self) -> Option<&GrantStore> {
+    /// Grants for this host: the host file ledger for
+    /// [`Self::with_host_state`], or the legacy DB store for
+    /// [`Self::new`]/[`Self::with_options*`]. Both variants expose the same
+    /// method set, so old call sites keep compiling unchanged.
+    pub fn grants(&self) -> Option<&PluginGrants> {
         self.shared.grants.as_ref()
+    }
+
+    /// Which optional DB-backed features are available on this host.
+    ///
+    /// This is the machine-readable degradation list: without a database every
+    /// entry in [`HostFeature::ALL`] is reported unavailable with
+    /// [`NO_DATABASE_REASON`]; core host management, package/lifecycle,
+    /// capability reports and the file grant ledger are always listed as
+    /// available.
+    pub fn feature_availability(&self) -> FeatureAvailability {
+        let flags: [(HostFeature, bool); 7] = [
+            (HostFeature::Audit, self.shared.audit.is_some()),
+            (HostFeature::Secrets, self.shared.secrets.is_some()),
+            (HostFeature::CatalogDrafts, self.shared.catalog.is_some()),
+            (HostFeature::Collections, self.shared.catalog.is_some()),
+            (HostFeature::Schedules, self.shared.schedules.is_some()),
+            (HostFeature::Blobs, self.shared.blobs.is_some()),
+            (
+                HostFeature::Verifications,
+                self.shared.verifications.is_some(),
+            ),
+        ];
+        let mut available = vec![
+            "package_directory",
+            "lifecycle",
+            "status",
+            "capability_report",
+            "grant_ledger",
+            "package_trust",
+            "host_management",
+        ];
+        let mut unavailable = Vec::new();
+        for (feature, present) in flags {
+            if present {
+                available.push(feature.as_str());
+            } else {
+                unavailable.push(UnavailableFeature {
+                    feature: feature.as_str(),
+                    reason: NO_DATABASE_REASON,
+                });
+            }
+        }
+        FeatureAvailability {
+            database: self.shared.audit.is_some(),
+            grants_source: match self.shared.grants.as_ref() {
+                Some(PluginGrants::Ledger(_)) => "ledger",
+                Some(PluginGrants::Db(_)) => "database",
+                None => "none",
+            },
+            available,
+            unavailable,
+        }
     }
 
     pub fn secrets(&self) -> Option<&SecretStore> {
@@ -595,6 +813,8 @@ impl PluginHost {
                         last_probe: None,
                         runtime: None,
                         gate: None,
+                        previous: None,
+                        install_dir: None,
                         spec: Some(spec),
                     },
                 );
@@ -755,6 +975,8 @@ impl PluginHost {
                 last_probe: None,
                 runtime,
                 gate,
+                previous: None,
+                install_dir: None,
             },
         );
     }
@@ -775,6 +997,17 @@ impl PluginHost {
             .entries
             .get(id)
             .map(|entry| entry.descriptor.clone())
+    }
+
+    /// Loopback address and per-launch token of a running HTTP service
+    /// sidecar. Storage plugins also answer here, but business service
+    /// assembly only uses it for `PluginKind::Service` packages.
+    pub fn runtime_endpoint(&self, id: &str) -> Option<(std::net::SocketAddr, String)> {
+        self.shared
+            .read()
+            .entries
+            .get(id)
+            .and_then(|entry| entry.runtime.as_ref().map(|runtime| runtime.endpoint()))
     }
 
     /// The manifest this plugin was inspected from, if the package was usable.
@@ -853,8 +1086,12 @@ impl PluginHost {
             .and_then(|entry| entry.spec.clone())
     }
 
-    /// Replace one entry in place and let the supervisor stop the old runtime
-    /// and start the new spec on its next pass. Requires an active supervisor.
+    /// Replace one entry in place and let the supervisor start the new spec on
+    /// its next pass. The old runtime is kept as the entry's `previous`
+    /// generation: it keeps serving as the last usable fallback if the new
+    /// package fails to start, and is stopped as soon as the new one runs or
+    /// the entry is disabled, removed or shut down. Requires an active
+    /// supervisor.
     pub fn replace(&self, spec: PluginSpec) -> Result<()> {
         if self
             .supervisor
@@ -866,13 +1103,28 @@ impl PluginHost {
                 "plugin supervision is not running".into(),
             ));
         }
-        {
+        let id = spec.id.clone();
+        let obsolete = {
             let mut inner = self.shared.write();
             let generation = inner
                 .entries
                 .get(&spec.id)
                 .map(|entry| entry.generation + 1)
                 .unwrap_or(1);
+            let (previous, obsolete) = match inner.entries.remove(&spec.id) {
+                Some(old) => match (old.runtime, old.gate) {
+                    (Some(runtime), gate) => (
+                        Some(PreviousRuntime {
+                            runtime,
+                            gate,
+                            install_dir: old.install_dir,
+                        }),
+                        old.previous,
+                    ),
+                    (None, _) => (old.previous, None),
+                },
+                None => (None, None),
+            };
             inner.entries.insert(
                 spec.id.clone(),
                 Entry {
@@ -889,9 +1141,15 @@ impl PluginHost {
                     last_probe: None,
                     runtime: None,
                     gate: None,
+                    previous,
+                    install_dir: None,
                     spec: Some(spec),
                 },
             );
+            obsolete
+        };
+        if let Some(obsolete) = obsolete {
+            crate::supervisor::stop_retired(self.shared.as_ref(), &id, obsolete, "replaced");
         }
         self.send(Intent::Wake)
     }
@@ -2519,5 +2777,183 @@ mod tests {
         assert!(report.granted.is_empty());
         assert_eq!(report.pending, vec!["net.fetch".to_string()]);
         assert!(report.requires_grant);
+    }
+
+    struct EmptySink;
+
+    impl ProviderSink for EmptySink {
+        fn register(&self, _kind: &str, _provider: Arc<dyn localreel_kernel::storage::Storage>) {}
+        fn unregister(&self, _kind: &str) {}
+        fn roots(&self, _kind: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn db_free_host_degrades_optional_stores_and_recovers_with_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ledger = crate::host_ledger::HostGrantLedger::open(&data).unwrap();
+        ledger
+            .grant(
+                "demo",
+                "0.1.0",
+                "net.fetch",
+                serde_json::json!({"hosts": ["api.example.com"]}),
+                Some(1),
+                None,
+            )
+            .unwrap();
+        let host = PluginHost::with_host_state(
+            data.join("plugins"),
+            Duration::from_secs(2),
+            PluginLimits::default(),
+            ledger.clone(),
+            None,
+            None,
+        );
+
+        // No database was created and no optional store is available.
+        assert!(!data.join("localreel.db").exists());
+        assert!(host.audit().is_none());
+        assert!(host.secrets().is_none());
+        assert!(host.catalog().is_none());
+        assert!(host.schedules().is_none());
+        assert!(host.blobs().is_none());
+        assert!(host.verifications().is_none());
+        let features = host.feature_availability();
+        assert!(!features.database);
+        assert_eq!(features.grants_source, "ledger");
+        assert_eq!(features.unavailable.len(), 7);
+        assert!(features
+            .unavailable
+            .iter()
+            .all(|feature| { feature.reason.contains("without a database") }));
+        assert!(features.available.contains(&"lifecycle"));
+        assert!(features.available.contains(&"capability_report"));
+        assert!(features.available.contains(&"grant_ledger"));
+
+        // The file ledger still answers grants for the DB-free host.
+        let grant = host
+            .grants()
+            .unwrap()
+            .grant(
+                "demo",
+                "0.1.0",
+                "fs.read",
+                serde_json::json!({}),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(grant.tier, 2);
+        assert!(host
+            .grants()
+            .unwrap()
+            .is_active("demo", "0.1.0", "fs.read")
+            .unwrap());
+        assert!(host.grants().unwrap().as_ledger().is_some());
+        assert!(host.grants().unwrap().as_db().is_none());
+
+        // Every capability path that needs audit or an optional store fails
+        // explicitly instead of silently reaching a plugin or the network.
+        let audit_error = host
+            .broker_fetch_for(
+                "demo",
+                "0.1.0",
+                BrokerRequest::get("https://api.example.com/x"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            audit_error,
+            KernelError::PermissionDenied(ref message) if message.contains("capability audit is unavailable")
+        ));
+        let fs_error = host
+            .fs_read_for(
+                "demo",
+                "0.1.0",
+                FsRequest {
+                    op: "read".into(),
+                    uri: "file:///tmp/x".into(),
+                    start: 0,
+                    len: 1,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            fs_error,
+            KernelError::PermissionDenied(ref message) if message.contains("capability audit is unavailable")
+        ));
+        assert!(matches!(
+            host.catalog_write_for("demo", "0.1.0", Vec::new())
+                .unwrap_err(),
+            KernelError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            host.schedule_request_for("demo", "0.1.0", 3600, serde_json::json!({}))
+                .unwrap_err(),
+            KernelError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            host.blob_write_for("demo", "0.1.0", "x", b"x").unwrap_err(),
+            KernelError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            host.blob_read_for("demo", "0.1.0", "x").unwrap_err(),
+            KernelError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            host.blob_delete_for("demo", "0.1.0", "x").unwrap_err(),
+            KernelError::PermissionDenied(_)
+        ));
+        assert_eq!(host.run_due_schedules().unwrap(), 0);
+        assert!(host.start(Vec::new(), Arc::new(EmptySink)).is_empty());
+
+        // No database file was created by any of the DB-free calls.
+        assert!(!data.join("localreel.db").exists());
+        drop(host);
+
+        // Supplying a database restores every optional store while grants
+        // still come from the file ledger (the DB GrantStore is not used).
+        let db_path = data.join("localreel.db");
+        let db = Database::open(db_path.to_str().unwrap(), 1).unwrap();
+        localreel_kernel::migrations::apply(&db, "plugin", crate::audit::migrations()).unwrap();
+        let db_handle = db.clone();
+        let host = PluginHost::with_host_state(
+            data.join("plugins"),
+            Duration::from_secs(2),
+            PluginLimits::default(),
+            crate::host_ledger::HostGrantLedger::open(&data).unwrap(),
+            Some(db),
+            Some(dir.path().join("verification.key")),
+        );
+        let features = host.feature_availability();
+        assert!(features.database);
+        assert_eq!(features.grants_source, "ledger");
+        assert!(
+            features.unavailable.is_empty(),
+            "{:?}",
+            features.unavailable
+        );
+        assert!(host.audit().is_some());
+        assert!(host.secrets().is_some());
+        assert!(host.catalog().is_some());
+        assert!(host.schedules().is_some());
+        assert!(host.blobs().is_some());
+        assert!(host.verifications().is_some());
+        assert!(host.grants().unwrap().as_ledger().is_some());
+        assert!(host
+            .grants()
+            .unwrap()
+            .is_active("demo", "0.1.0", "fs.read")
+            .unwrap());
+        // The legacy table was never written by the file-ledger host.
+        let legacy_grants: i64 = db_handle
+            .with_read(|connection| {
+                Ok(connection
+                    .query_row("SELECT COUNT(*) FROM plugin_grants", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(legacy_grants, 0);
     }
 }

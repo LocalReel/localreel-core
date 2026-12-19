@@ -16,11 +16,13 @@ pub mod blob;
 pub mod broker;
 pub mod broker_client;
 pub mod capability;
+pub mod capability_catalog;
 pub mod catalog;
 pub mod fs_broker;
 mod gate;
 pub mod grants;
 pub mod host;
+pub mod host_ledger;
 pub mod http;
 pub mod limits;
 pub mod manifest;
@@ -43,17 +45,26 @@ pub use capability::{
     scope_digest, CapabilityDescriptor, CapabilityRequest, NetFetchScope, RequestedCapability,
     CAPABILITIES,
 };
+pub use capability_catalog::{
+    default_storage_declaration, CatalogProviderSink, DeclarationFactory, SourceRootsProvider,
+    StorageBindingFactory, STORAGE_CAPABILITY, STORAGE_CAPABILITY_VERSION,
+};
 pub use catalog::{CatalogDraft, CatalogDraftStore};
 pub use fs_broker::{FsEntry, FsRequest};
 pub use gate::Gate;
-pub use grants::{CapabilityGrant, GrantStore};
+pub use grants::{CapabilityGrant, GrantStore, PluginGrants};
 pub use host::{
-    CapabilityReport, PluginDescriptor, PluginFailure, PluginHost, PluginSpec, PluginState,
-    ProxyResponse,
+    CapabilityReport, FeatureAvailability, HostFeature, PluginDescriptor, PluginFailure,
+    PluginHost, PluginSpec, PluginState, ProxyResponse, UnavailableFeature,
+};
+pub use host_ledger::{
+    AccessDecision, ActiveProvider, GrantChange, GrantEntry, GrantLedgerSnapshot, HostGrantLedger,
+    ImportedFrom, LegacyImportReport, LegacyRejection, GRANT_LEDGER_SCHEMA, GRANT_META_SCHEMA,
 };
 pub use limits::PluginLimits;
 pub use manifest::{
-    Manifest, PluginError, PluginKind, API_VERSION, PERMISSION_NETWORK, PERMISSION_STORAGE_READ,
+    safe_artifact_segment, Manifest, PluginError, PluginKind, API_VERSION, PERMISSION_NETWORK,
+    PERMISSION_STORAGE_READ,
 };
 pub use package::{digest, extract, inspect, sign_package, verify_signature};
 pub use runtime::{PluginRuntime, PluginSandbox};

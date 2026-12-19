@@ -8,7 +8,10 @@ description = "Sidecar plugin runtime and package format for LocalReel storage p
 publish = false
 
 [dependencies]
+fs4.workspace = true
 localreel-kernel = { path = "../localreel-kernel" }
+localreel-capabilities = { path = "../localreel-capabilities" }
+localreel-plugin-sdk = { path = "../localreel-plugin-sdk" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,6 +28,7 @@ ed25519-dalek.workspace = true
 getrandom = "0.2"
 
 [dev-dependencies]
+localreel-media = { path = "../localreel-media" }
 tempfile.workspace = true
 walkdir.workspace = true
 

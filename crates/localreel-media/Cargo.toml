@@ -8,8 +8,20 @@ description = "First-party LocalReel media domain: sources, media, state, scan h
 publish = false
 
 [dependencies]
+fs4.workspace = true
 localreel-kernel = { path = "../localreel-kernel" }
+localreel-capabilities = { path = "../localreel-capabilities" }
 localreel-format = { path = "../localreel-format" }
+localreel-media-contract = { path = "../localreel-media-contract" }
+localreel-media-library = { path = "../localreel-media-library" }
+localreel-media-scanner = { path = "../localreel-media-scanner" }
+localreel-media-playback = { path = "../localreel-media-playback" }
+localreel-media-processing = { path = "../localreel-media-processing" }
+localreel-account = { path = "../localreel-account" }
+localreel-history = { path = "../localreel-history" }
+localreel-user-state = { path = "../localreel-user-state" }
+localreel-share = { path = "../localreel-share" }
+localreel-business-contract = { path = "../localreel-business-contract" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -26,4 +38,3 @@ ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-

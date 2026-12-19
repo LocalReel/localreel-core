@@ -1,0 +1,14 @@
+[package]
+name = "localreel-empty-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Empty LocalReel host: no business plugins, database, listener or tool processes"
+publish = false
+
+[dependencies]
+localreel-runtime = { path = "../localreel-runtime" }
+
+[dev-dependencies]
+tempfile.workspace = true

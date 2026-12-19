@@ -1,0 +1,22 @@
+[package]
+name = "localreel-business-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "First-party T19 business service plugin: accounts, favorites/progress, history, share links"
+publish = false
+
+[dependencies]
+fs4.workspace = true
+localreel-kernel = { path = "../localreel-kernel" }
+localreel-account = { path = "../localreel-account" }
+localreel-history = { path = "../localreel-history" }
+localreel-user-state = { path = "../localreel-user-state" }
+localreel-share = { path = "../localreel-share" }
+localreel-media-contract = { path = "../localreel-media-contract" }
+localreel-business-contract = { path = "../localreel-business-contract" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true

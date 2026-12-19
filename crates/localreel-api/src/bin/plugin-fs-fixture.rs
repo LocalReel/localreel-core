@@ -62,7 +62,13 @@ impl Handler for FsHandler {
 
 fn main() {
     let broker = BrokerClient::from_env().expect("fs broker is unavailable");
-    if let Err(error) = server::run_stdio(Box::new(FsHandler { broker })) {
+    let http = std::env::args().any(|arg| arg == "--http");
+    let result = if http {
+        server::run(Box::new(FsHandler { broker }))
+    } else {
+        server::run_stdio(Box::new(FsHandler { broker }))
+    };
+    if let Err(error) = result {
         eprintln!("fs fixture failed: {error}");
         std::process::exit(1);
     }

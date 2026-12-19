@@ -1,0 +1,15 @@
+[package]
+name = "localreel-media-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Versioned LocalReel media contract: v1 DTOs, discovery/probe contracts and capability declarations"
+publish = false
+
+[dependencies]
+localreel-format = { path = "../localreel-format" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

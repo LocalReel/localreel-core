@@ -14,7 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use localreel_kernel::error::Result;
@@ -54,6 +55,9 @@ pub struct WatcherManager {
     jobs: JobQueue,
     enabled: bool,
     debounce: Duration,
+    /// Whether a scanner provider is part of the current assembly. Disabling
+    /// it closes watcher subscriptions and suppresses debounced scan enqueue.
+    scanner_available: Arc<AtomicBool>,
     inner: Mutex<Inner>,
 }
 
@@ -95,12 +99,24 @@ impl WatcherManager {
             jobs,
             enabled,
             debounce,
+            scanner_available: Arc::new(AtomicBool::new(true)),
             inner: Mutex::new(Inner::default()),
         }
     }
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Runtime assembly switch used by the server when the scanner component is
+    /// removed. Existing watcher tasks observe the same atomic flag and stop
+    /// enqueueing scans; `refresh` stops the OS subscriptions.
+    pub fn set_scanner_available(&self, available: bool) {
+        self.scanner_available.store(available, Ordering::SeqCst);
+    }
+
+    pub fn scanner_available(&self) -> bool {
+        self.scanner_available.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> WatcherStatus {
@@ -125,7 +141,9 @@ impl WatcherManager {
         let mut desired: BTreeMap<i64, (String, std::path::PathBuf)> = BTreeMap::new();
         let mut skipped: Vec<String> = Vec::new();
 
-        if self.enabled {
+        if self.enabled && !self.scanner_available() {
+            skipped.push("scanner unavailable".to_string());
+        } else if self.enabled {
             for source in sources {
                 if !source.enabled {
                     continue;
@@ -226,6 +244,7 @@ impl WatcherManager {
             self.jobs.clone(),
             source_id,
             self.debounce,
+            self.scanner_available.clone(),
         ));
         Ok(ActiveWatcher {
             uri: uri.to_string(),
@@ -241,6 +260,7 @@ async fn debounce_loop(
     jobs: JobQueue,
     source_id: i64,
     debounce: Duration,
+    scanner_available: Arc<AtomicBool>,
 ) {
     while events.recv().await.is_some() {
         let mut settle = tokio::time::Instant::now() + debounce;
@@ -254,6 +274,9 @@ async fn debounce_loop(
                 }
                 _ = tokio::time::sleep_until(settle) => break,
             }
+        }
+        if !scanner_available.load(Ordering::SeqCst) {
+            continue;
         }
         // An event observed while discovery is running may concern a directory
         // already visited. Wait for that run to finish, then enqueue a fresh run.
@@ -398,6 +421,7 @@ mod tests {
             jobs.clone(),
             source.id,
             Duration::from_millis(10),
+            Arc::new(AtomicBool::new(true)),
         ));
         sender.send(()).unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -480,6 +504,34 @@ mod tests {
             scans[0].dedupe_key.as_deref(),
             Some(format!("scan:{}", source.id).as_str())
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_scanner_stops_watchers_and_suppresses_scan_enqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let (media, jobs, _source) = fixture(dir.path(), library.path());
+        let manager =
+            WatcherManager::with_debounce(media, jobs.clone(), true, Duration::from_millis(50));
+        manager.refresh().unwrap();
+        assert_eq!(manager.status().active, 1);
+
+        // Runtime removal suppresses an already-live debounce task.
+        manager.set_scanner_available(false);
+        std::fs::write(library.path().join("new-episode.mp4"), b"x").unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            jobs.list_recent(20).unwrap().is_empty(),
+            "watch must not enqueue a scan when the scanner is unavailable"
+        );
+
+        manager.refresh().unwrap();
+        let status = manager.status();
+        assert_eq!(status.active, 0);
+        assert!(status
+            .skipped
+            .iter()
+            .any(|entry| entry == "scanner unavailable"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

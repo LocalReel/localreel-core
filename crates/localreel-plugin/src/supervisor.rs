@@ -22,9 +22,10 @@ use tracing::{info, warn};
 
 use crate::gate::Gate;
 use crate::host::{
-    Desired, Inner, PluginDescriptor, PluginFailure, PluginSpec, PluginState, Shared,
+    Desired, Inner, PluginDescriptor, PluginFailure, PluginSpec, PluginState, PreviousRuntime,
+    Shared,
 };
-use crate::manifest::PluginError;
+use crate::manifest::{PluginError, PluginKind};
 use crate::package::{digest, extract, verify_signature};
 use crate::runtime::{PluginRuntime, PluginSandbox};
 use crate::storage::PluginStorage;
@@ -165,7 +166,7 @@ fn plan(inner: &Inner, now: Instant) -> Vec<Action> {
         };
         match entry.desired {
             Desired::Stopped => {
-                if entry.runtime.is_some() {
+                if entry.runtime.is_some() || entry.previous.is_some() {
                     actions.push(Action::Stop {
                         id: id.clone(),
                         reason: "stopped",
@@ -207,7 +208,7 @@ fn plan(inner: &Inner, now: Instant) -> Vec<Action> {
 fn start_entry(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str) {
     // Bump the generation before the blocking work so a late observer cannot
     // mistake the old process for the new one.
-    let spec = {
+    let (spec, generation) = {
         let mut inner = shared.write();
         let Some(entry) = inner.entries.get_mut(id) else {
             return;
@@ -215,13 +216,14 @@ fn start_entry(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str) {
         entry.generation += 1;
         entry.descriptor.state = PluginState::Starting;
         entry.descriptor.running = false;
-        entry.spec.clone()
+        (entry.spec.clone(), entry.generation)
     };
     let Some(spec) = spec else {
         return;
     };
 
     let install_root = shared.install_root.join(&spec.manifest.id);
+    let version_dir = generation_dir(&install_root, &spec, generation);
     let roots = sink.roots(&spec.manifest.id);
     let host_url = shared
         .host_url
@@ -251,18 +253,52 @@ fn start_entry(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str) {
             );
         }
     }
-    match spawn(&spec, &install_root, roots, host_url, shared.limits) {
+    match spawn(
+        &spec,
+        &install_root,
+        generation,
+        roots,
+        host_url,
+        shared.limits,
+    ) {
         Ok(runtime) => {
+            let previous = {
+                let mut inner = shared.write();
+                let Some(entry) = inner.entries.get_mut(id) else {
+                    return;
+                };
+                let previous = entry.previous.take();
+                // Refuse new calls on the retired generation before the new
+                // one becomes visible as Running, so no observer can see a
+                // live new generation next to an open old gate.
+                if let Some(gate) = previous
+                    .as_ref()
+                    .and_then(|previous| previous.gate.as_ref())
+                {
+                    gate.close();
+                }
+                previous
+            };
+            // Stop and clean the retired generation before publishing the new
+            // one. When observer code sees `Running` (and the new provider is
+            // registered), the old provider handle is closed, its process is
+            // gone and its extraction directory has been removed.
+            if let Some(previous) = previous {
+                stop_retired(shared.as_ref(), id, previous, "replaced");
+            }
             let gate = Gate::new();
-            sink.register(
-                &spec.manifest.id,
-                Arc::new(PluginStorage::with_gate(runtime.clone(), gate.clone())),
-            );
-            {
+            if spec.manifest.kind == PluginKind::Storage {
+                sink.register(
+                    &spec.manifest.id,
+                    Arc::new(PluginStorage::with_gate(runtime.clone(), gate.clone())),
+                );
+            }
+            let started = {
                 let mut inner = shared.write();
                 if let Some(entry) = inner.entries.get_mut(id) {
                     entry.runtime = Some(runtime);
                     entry.gate = Some(gate);
+                    entry.install_dir = Some(version_dir.clone());
                     entry.running_revision = entry.desired_revision;
                     entry.attempts = 0;
                     entry.health_failures = 0;
@@ -274,7 +310,19 @@ fn start_entry(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str) {
                     entry.descriptor.error = None;
                     entry.descriptor.started_at = Some(localreel_kernel::time::now_secs());
                     entry.descriptor.generation = entry.generation;
+                    true
+                } else {
+                    false
                 }
+            };
+            if !started {
+                // The entry was removed while this generation was starting;
+                // do not leave its extraction behind.
+                let _ = std::fs::remove_dir_all(&version_dir);
+                if let Some(parent) = version_dir.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+                return;
             }
             shared.record_audit(id, "start", &format!("version {}", spec.manifest.version));
             info!(plugin = %id, "plugin started");
@@ -309,6 +357,7 @@ fn start_entry(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str) {
 fn spawn(
     spec: &PluginSpec,
     install_root: &Path,
+    generation: u64,
     roots: Vec<String>,
     host_url: Option<String>,
     limits: crate::limits::PluginLimits,
@@ -347,7 +396,14 @@ fn spawn(
             ));
         }
     }
-    let version_dir = install_root.join(&spec.manifest.version);
+    // Every start extracts into its own generation directory. A previous
+    // process (for example the last usable package kept registered while an
+    // upgrade is being tried, or a provider handle a consumer still holds) can
+    // keep an old executable mapped on Windows and Unix, so reusing
+    // `<version>` as the extraction directory would make reinstalling or
+    // rolling back to an already-running version fail with a sharing
+    // violation. Generation directories are never rewritten while alive.
+    let version_dir = generation_dir(install_root, spec, generation);
     let manifest = extract(&spec.package, &version_dir)
         .map_err(|error| (error.to_string(), is_permanent(&error)))?;
     let program = version_dir.join(&manifest.entry.program);
@@ -364,8 +420,23 @@ fn spawn(
             sandbox_program: spec.sandbox_program.clone(),
         },
     )
-    .map_err(|error| (error.to_string(), is_permanent(&error)))?;
+    .map_err(|error| {
+        // The extraction is ours and the process never reached a running
+        // state; do not leave a generation directory behind for a failed start.
+        let _ = std::fs::remove_dir_all(&version_dir);
+        if let Some(parent) = version_dir.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        (error.to_string(), is_permanent(&error))
+    })?;
     Ok(Arc::new(runtime))
+}
+
+/// Directory that holds one extracted generation for one package version.
+fn generation_dir(install_root: &Path, spec: &PluginSpec, generation: u64) -> std::path::PathBuf {
+    install_root
+        .join(&spec.manifest.version)
+        .join(format!("g{generation}"))
 }
 
 /// A package that cannot be read is a configuration problem, not a transient
@@ -399,11 +470,16 @@ fn stop_entry(
     reason: &'static str,
     then: Desired,
 ) {
-    let (runtime, gate) = {
+    let (runtime, gate, previous, install_dir) = {
         let mut inner = shared.write();
         match inner.entries.get_mut(id) {
-            Some(entry) => (entry.runtime.take(), entry.gate.take()),
-            None => (None, None),
+            Some(entry) => (
+                entry.runtime.take(),
+                entry.gate.take(),
+                entry.previous.take(),
+                entry.install_dir.take(),
+            ),
+            None => (None, None, None, None),
         }
     };
 
@@ -439,6 +515,10 @@ fn stop_entry(
         }
         runtime.terminate();
     }
+    cleanup_install_dir(install_dir);
+    if let Some(previous) = previous {
+        stop_retired(shared.as_ref(), id, previous, reason);
+    }
 
     {
         let mut inner = shared.write();
@@ -463,11 +543,15 @@ fn stop_entry(
 }
 
 fn handle_exit(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str, status: &str) {
-    let (runtime, gate) = {
+    let (runtime, gate, install_dir) = {
         let mut inner = shared.write();
         match inner.entries.get_mut(id) {
-            Some(entry) => (entry.runtime.take(), entry.gate.take()),
-            None => (None, None),
+            Some(entry) => (
+                entry.runtime.take(),
+                entry.gate.take(),
+                entry.install_dir.take(),
+            ),
+            None => (None, None, None),
         }
     };
     if let Some(gate) = &gate {
@@ -475,6 +559,7 @@ fn handle_exit(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>, id: &str, sta
     }
     sink.unregister(id);
     drop(runtime);
+    cleanup_install_dir(install_dir);
 
     {
         let mut inner = shared.write();
@@ -629,10 +714,66 @@ fn stop_all(shared: &Arc<Shared>, sink: &Arc<dyn ProviderSink>) {
             .read()
             .entries
             .get(&id)
-            .is_some_and(|entry| entry.runtime.is_some());
+            .is_some_and(|entry| entry.runtime.is_some() || entry.previous.is_some());
         if running {
             stop_entry(shared, sink, &id, "shutdown", Desired::Stopped);
         }
+    }
+}
+
+/// Close the gate and terminate a retired generation.
+///
+/// The old provider handle may still be held by a caller, so closing its gate
+/// is what makes every later read fail; terminating the process releases the
+/// executable, ports and job object.
+pub(crate) fn stop_retired(
+    shared: &Shared,
+    id: &str,
+    previous: PreviousRuntime,
+    reason: &'static str,
+) {
+    if let Some(gate) = &previous.gate {
+        gate.close();
+        let deadline = Instant::now() + shared.stop_timeout;
+        while gate.inflight() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if gate.inflight() > 0 {
+            warn!(
+                plugin = %id,
+                "stop timed out with {} request(s) still in flight",
+                gate.inflight()
+            );
+        }
+    }
+    previous.runtime.close_stdin();
+    let deadline = Instant::now() + STOP_GRACE;
+    while Instant::now() < deadline {
+        if previous.runtime.poll_exit().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    previous.runtime.terminate();
+    cleanup_install_dir(previous.install_dir);
+    shared.record_audit(id, "stop", reason);
+    info!(plugin = %id, reason, "retired plugin generation stopped");
+}
+
+/// Best-effort removal of one extracted generation directory.
+///
+/// The process has already exited and its gate is closed, so no new caller can
+/// reach these files. The parent version directory is removed when it becomes
+/// empty; failures (for example a still-open handle) are left for the next
+/// cleanup rather than turning a completed stop into an error.
+fn cleanup_install_dir(dir: Option<std::path::PathBuf>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let parent = dir.parent().map(Path::to_path_buf);
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Some(parent) = parent {
+        let _ = std::fs::remove_dir(parent);
     }
 }
 
@@ -688,6 +829,7 @@ mod tests {
         let result = spawn(
             &spec,
             &dir.path().join("install"),
+            1,
             Vec::new(),
             None,
             crate::limits::PluginLimits::default(),
@@ -721,6 +863,7 @@ mod tests {
         let result = spawn(
             &spec,
             &dir.path().join("install"),
+            1,
             Vec::new(),
             None,
             crate::limits::PluginLimits::default(),

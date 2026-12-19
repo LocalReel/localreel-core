@@ -597,6 +597,11 @@ impl PluginRuntime {
         self.stdio.is_some()
     }
 
+    /// Loopback endpoint and per-launch token of an HTTP service sidecar.
+    pub fn endpoint(&self) -> (SocketAddr, String) {
+        (self.address, self.token.clone())
+    }
+
     /// One JSON-RPC call over the stdio control channel.
     pub fn stdio_call(
         &self,

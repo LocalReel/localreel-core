@@ -1,14 +1,17 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use localreel_kernel::db::Database;
 use localreel_kernel::error::Result;
 use localreel_kernel::media_ops::{MediaInput, MediaOps};
 use localreel_kernel::storage::MediaUri;
+use localreel_media_processing::ProcessingOperation;
 use serde::{Deserialize, Serialize};
 
 use crate::backup::validate_backup;
 use crate::backup::{import_backup, Backup};
+use crate::processing_slot::MediaProcessingSlot;
 use crate::scan::discover_source;
 use crate::service::MediaService;
 
@@ -36,6 +39,10 @@ pub struct RestoreInput<'a> {
     pub thumbnail_dir: &'a Path,
     pub dry_run: bool,
     pub cancel: &'a AtomicBool,
+    /// Production jobs pass the selected processing slot so restore probes and
+    /// thumbnails execute through the same provider as normal handlers. `None`
+    /// keeps the old library/test helper path.
+    pub processing: Option<&'a Arc<MediaProcessingSlot>>,
 }
 
 pub fn restore_backup(
@@ -49,6 +56,7 @@ pub fn restore_backup(
         thumbnail_dir,
         dry_run,
         cancel,
+        processing,
     } = input;
     validate_backup(backup)?;
     let mut report = RestoreReport {
@@ -145,7 +153,18 @@ pub fn restore_backup(
             }
 
             if media.duration.is_none() || media.video_codec.is_none() {
-                match media_ops.probe(&MediaInput::path(&path), cancel) {
+                let probe_result = match processing {
+                    Some(slot) => match slot.acquire(ProcessingOperation::Probe) {
+                        Ok(provider) => provider
+                            .probe_classified(&MediaInput::path(&path), cancel)
+                            .map_err(|failure| failure.message),
+                        Err(error) => Err(error.message),
+                    },
+                    None => media_ops
+                        .probe(&MediaInput::path(&path), cancel)
+                        .map_err(|error| error.to_string()),
+                };
+                match probe_result {
                     Ok(probe) => match service.apply_probe_for_media(&media, &probe) {
                         Ok(true) => {
                             media.duration = probe.duration;
@@ -182,7 +201,29 @@ pub fn restore_backup(
                     .filter(|duration| duration.is_finite() && *duration > 0.0)
                     .map(|duration| (duration * 0.1).min(10.0))
                     .unwrap_or(0.0);
-                match media_ops.thumbnail(&MediaInput::path(&path), &output, seek, 480, cancel) {
+                if let Some(parent) = output.parent() {
+                    if let Err(error) = std::fs::create_dir_all(parent) {
+                        report.warnings.push(format!(
+                            "media {} thumbnail directory failed: {error}",
+                            media.id
+                        ));
+                        continue;
+                    }
+                }
+                let thumbnail_result = match processing {
+                    Some(slot) => match slot.acquire(ProcessingOperation::Thumbnail) {
+                        Ok(provider) => {
+                            provider.thumbnail(&MediaInput::path(&path), &output, seek, 480, cancel)
+                        }
+                        Err(error) => {
+                            Err(localreel_kernel::error::KernelError::Media(error.message))
+                        }
+                    },
+                    None => {
+                        media_ops.thumbnail(&MediaInput::path(&path), &output, seek, 480, cancel)
+                    }
+                };
+                match thumbnail_result {
                     Ok(()) => {
                         let size = std::fs::metadata(&output)
                             .map(|metadata| i64::try_from(metadata.len()).unwrap_or(i64::MAX))

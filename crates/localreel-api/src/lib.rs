@@ -6,6 +6,7 @@
 
 pub mod audit_guard;
 pub mod auth;
+pub mod capabilities;
 pub mod error;
 pub mod extensions;
 pub mod guard;

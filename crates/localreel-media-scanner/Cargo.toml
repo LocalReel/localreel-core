@@ -1,0 +1,20 @@
+[package]
+name = "localreel-media-scanner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel media scanner candidate: Walks storage, owns scan_runs/scan_issues, applies discovery through the media library"
+publish = false
+
+[dependencies]
+localreel-db = { path = "../localreel-db" }
+localreel-foundation = { path = "../localreel-foundation" }
+localreel-media-contract = { path = "../localreel-media-contract" }
+localreel-media-library = { path = "../localreel-media-library" }
+localreel-storage-local = { path = "../localreel-storage-local" }
+rusqlite.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

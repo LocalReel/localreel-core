@@ -1,0 +1,16 @@
+[package]
+name = "localreel-share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LocalReel share-link data owner (T19)"
+publish = false
+
+[dependencies]
+localreel-kernel = { path = "../localreel-kernel" }
+localreel-business-contract = { path = "../localreel-business-contract" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

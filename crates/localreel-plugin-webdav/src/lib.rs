@@ -1,15 +1,16 @@
 //! WebDAV storage provider for LocalReel.
 //!
-//! The plugin speaks the sidecar protocol (see `localreel_plugin::server`) and
+//! The plugin speaks the sidecar protocol through `localreel-plugin-sdk` and
 //! maps `PROPFIND`/`GET` against a WebDAV base URL to the host's storage
 //! contract. URIs are the full HTTP(S) URLs of the objects, which is how the
-//! host stores remote media.
+//! host stores remote media. The only LocalReel dependency is the author SDK;
+//! the host runtime, database and kernel are not linked in.
 
 use std::io::Read;
 use std::time::Duration;
 
 use base64::Engine as _;
-use localreel_plugin::server::{Entry, Handler, HandlerError, Stat};
+use localreel_plugin_sdk::{Entry, Handler, HandlerError, Stat};
 use serde_json::Value;
 
 pub struct WebDavConfig {
@@ -187,7 +188,7 @@ fn normalize(value: &str) -> String {
 }
 
 fn decode_href(value: &str) -> String {
-    localreel_plugin::server::percent_decode(value)
+    localreel_plugin_sdk::percent_decode(value)
 }
 
 /// Turn an href from a multistatus response into an absolute URL.

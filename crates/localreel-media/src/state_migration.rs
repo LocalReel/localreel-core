@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use localreel_kernel::db::Database;
 use localreel_kernel::error::{KernelError, Result};
+use localreel_user_state::UserStateStore;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -61,6 +62,11 @@ pub fn migrate_legacy_state(
     source_id: Option<i64>,
     dry_run: bool,
 ) -> Result<StateMigrationReport> {
+    let _owner_lease = if dry_run {
+        None
+    } else {
+        Some(crate::backup::acquire_business_owner_lease(db)?)
+    };
     if !legacy_path.is_file() {
         return Err(KernelError::InvalidInput(format!(
             "legacy database does not exist: {}",
@@ -97,6 +103,7 @@ pub fn migrate_legacy_state(
         conflicts: 0,
         details: Vec::new(),
     };
+    let mut pending_writes: Vec<MediaState> = Vec::new();
 
     for legacy_state in legacy_states {
         let episode = episode_key(&legacy_state.filename);
@@ -150,7 +157,7 @@ pub fn migrate_legacy_state(
         }
 
         if changed && !dry_run {
-            service.save_state(&current)?;
+            pending_writes.push(current.clone());
         }
         push_detail(
             &mut report,
@@ -161,6 +168,18 @@ pub fn migrate_legacy_state(
             before_position,
             after,
         );
+    }
+
+    if !pending_writes.is_empty() {
+        let now = localreel_kernel::time::now_secs();
+        db.with_write(|connection| {
+            let transaction = connection.transaction()?;
+            for state in &pending_writes {
+                UserStateStore::upsert_state_in_transaction(&transaction, state, now)?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })?;
     }
 
     Ok(report)
