@@ -1137,6 +1137,7 @@ dependencies = [
  "localreel-foundation",
  "localreel-jobs",
  "localreel-storage-local",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

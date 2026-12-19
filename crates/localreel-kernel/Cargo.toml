@@ -18,5 +18,8 @@ localreel-db = { path = "../localreel-db" }
 localreel-jobs = { path = "../localreel-jobs" }
 localreel-storage-local = { path = "../localreel-storage-local" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["process"] }
+
 [dev-dependencies]
 tempfile.workspace = true

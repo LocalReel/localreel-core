@@ -1493,6 +1493,13 @@ pub fn build_transcode_args(
 }
 
 fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // Wrappers may leave helpers holding the capture pipes open. Signal
+        // the dedicated group while the child still owns its process ID.
+        use rustix::process::{kill_process_group, Pid, Signal};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
     #[cfg(windows)]
     {
         // Kill the whole tree. On Windows the resolved ffmpeg can be a shim or
@@ -1618,6 +1625,14 @@ fn binary_command(binary: &Path) -> Command {
             return command;
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut command = Command::new(binary);
+        command.process_group(0);
+        command
+    }
+    #[cfg(not(unix))]
     Command::new(binary)
 }
 
