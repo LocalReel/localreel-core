@@ -678,6 +678,12 @@ impl PluginRuntime {
         // timeout per attempt (see ADR-015's follow-up).
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
+            // A failed launch can leave a closed stdio pipe. This generation
+            // cannot recover after its process exits, even within the grace period.
+            if let Some(status) = self.poll_exit() {
+                last_error = format!("plugin exited before becoming healthy ({status})");
+                break;
+            }
             if self.probe(Duration::from_secs(2)) {
                 return Ok(());
             }
