@@ -439,6 +439,51 @@ fn unified_experience(id: &str, version: &str, publisher: &str, text: &str) -> V
     )
 }
 
+/// A unified package carrying a Web/Electron route and page document.
+fn unified_web_experience(id: &str, version: &str, publisher: &str) -> (Vec<u8>, Vec<u8>) {
+    let component_id = format!("{id}.web");
+    let document = serde_json::to_vec_pretty(&json!({
+        "id": component_id,
+        "routes": ["home", "library"],
+        "start": "home",
+        "pages": {
+            "home": { "sections": ["continue"], "desktopSections": ["continue"] },
+            "library": { "sections": ["header", "results"] }
+        }
+    }))
+    .unwrap();
+    let manifest = json!({
+        "format": "localreel.package",
+        "format_version": 1,
+        "id": id,
+        "version": version,
+        "publisher": publisher,
+        "name": { "en": format!("Unified Web {id}") },
+        "description": { "en": "Test web experience" },
+        "files": [{
+            "path": "web.json",
+            "bytes": document.len(),
+            "sha256": sha256(&document)
+        }],
+        "components": [{
+            "id": component_id,
+            "group": "experience",
+            "required": true,
+            "roles": ["web", "desktop"],
+            "runtime": "web",
+            "host_api": { "min": "1.0.0", "max": "1.0.0" },
+            "entry": { "path": "web.json" },
+            "permissions": []
+        }]
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let archive = write_zip(&[
+        ("manifest.json".to_string(), manifest_bytes),
+        ("web.json".to_string(), document.clone()),
+    ]);
+    (archive, document)
+}
+
 /// A valid unified package with a single server-side `process` component (no
 /// declarative document), used to prove component routes only serve
 /// declarative components and that `kind` becomes `plugin`.
@@ -1370,6 +1415,8 @@ async fn unified_component_document_and_assets_are_served_only_for_published_pac
         .await;
     let legacy_bytes = legacy_experience("lr.test.legacy", "1.0.0", "Legacy");
     harness.publish_ok(legacy_bytes, false, None).await;
+    let (web_bytes, web_document) = unified_web_experience("lr.test.web", "1.0.0", "lr.test");
+    harness.publish_ok(web_bytes, false, None).await;
 
     // Component document: raw validated document bytes.
     let document_uri = format!("/api/v1/extensions/{id}/{version}/components/{id}.exp/document");
@@ -1393,6 +1440,19 @@ async fn unified_component_document_and_assets_are_served_only_for_published_pac
     assert_eq!(response.headers().get("content-type").unwrap(), "image/png");
     assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
     assert_eq!(body_bytes(response).await, ASSET_BYTES);
+
+    // Web component documents are served raw to browser/Electron hosts after
+    // validating the declarative route/page subset they may interpret.
+    let web_document_uri =
+        "/api/v1/extensions/lr.test.web/1.0.0/components/lr.test.web.web/document";
+    let response = harness.get(web_document_uri, &harness.viewer).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "application/json"
+    );
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(body_bytes(response).await, web_document);
 
     // Unlisted or unsafe asset paths are plain 404s.
     for uri in [

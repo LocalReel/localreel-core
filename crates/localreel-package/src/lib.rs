@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod flow;
 pub mod model;
 pub mod preview;
 pub mod scope;
@@ -652,12 +653,17 @@ fn validate_declarative_documents(
     manifest: &Manifest,
 ) -> Result<()> {
     for component in &manifest.components {
-        if component.runtime != RuntimeKind::Declarative {
-            continue;
-        }
         let Some(path) = component.entry.path.as_deref() else {
             continue;
         };
+        let flow = path.ends_with(".flow.json")
+            && matches!(
+                component.runtime,
+                RuntimeKind::Declarative | RuntimeKind::Web
+            );
+        if !flow && component.runtime != RuntimeKind::Declarative {
+            continue;
+        }
         let mut entry = archive
             .by_name(path)
             .map_err(|_| PackageError::new("archive_invalid", "declarative entry is missing"))?;
@@ -675,6 +681,10 @@ fn validate_declarative_documents(
                     component.id
                 ),
             ));
+        }
+        if flow {
+            flow::validate_flow(&bytes, &component.id)?;
+            continue;
         }
         let document = localreel_experience::Document::parse(&bytes).map_err(|error| {
             PackageError::new(

@@ -893,9 +893,12 @@ impl Store {
                 "component {component} of extension {id} {version}"
             )));
         };
-        if definition.runtime != RuntimeKind::Declarative {
+        if !matches!(
+            definition.runtime,
+            RuntimeKind::Declarative | RuntimeKind::Web
+        ) {
             return Err(ApiError::not_found(format!(
-                "component {component} of extension {id} {version} has no declarative document"
+                "component {component} of extension {id} {version} has no document"
             )));
         }
         let Some(path) = definition.entry.path.as_deref() else {
@@ -904,10 +907,22 @@ impl Store {
             ));
         };
         let document_bytes =
-            localreel_package::read_member_bytes(&bytes, path).map_err(|error| {
-                tracing::error!(error = %error, id = %id, version = %version, component = %component, "cannot read the published component document");
-                ApiError::internal("the published component document is unavailable")
-            })?;
+        localreel_package::read_member_bytes(&bytes, path).map_err(|error| {
+            tracing::error!(error = %error, id = %id, version = %version, component = %component, "cannot read the published component document");
+            ApiError::internal("the published component document is unavailable")
+        })?;
+        if path.ends_with(".flow.json") {
+            localreel_package::flow::validate_flow(&document_bytes, &definition.id)
+                .map_err(|_| ApiError::internal("the published media flow is invalid"))?;
+            return Ok(document_bytes);
+        }
+        if definition.runtime == RuntimeKind::Web {
+            Self::validate_web_document(&document_bytes, &definition.id).map_err(|reason| {
+            tracing::error!(reason = reason, id = %id, version = %version, component = %component, "the published web component document is invalid");
+            ApiError::internal("the published component document is invalid")
+        })?;
+            return Ok(document_bytes);
+        }
         let document = localreel_experience::Document::parse(&document_bytes).map_err(|error| {
             tracing::error!(error = %error.wire(), id = %id, version = %version, component = %component, "the published component document no longer validates");
             ApiError::internal("the published component document is invalid")
@@ -918,6 +933,143 @@ impl Store {
             ));
         }
         Ok(document_bytes)
+    }
+
+    /// Validate the declarative route/page document consumed by Web and Electron
+    /// hosts. Only the fields the host interprets are accepted; executable URLs or
+    /// arbitrary component code are never part of this format.
+    fn validate_web_document(bytes: &[u8], expected_id: &str) -> Result<(), &'static str> {
+        let value: Value =
+            serde_json::from_slice(bytes).map_err(|_| "web document is not valid JSON")?;
+        let object = value.as_object().ok_or("web document must be an object")?;
+        if object.get("id").and_then(Value::as_str) != Some(expected_id) {
+            return Err("web document id does not match its component");
+        }
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "id" | "routes" | "start" | "pages"))
+        {
+            return Err("web document declares an unknown top-level field");
+        }
+        let routes = object
+            .get("routes")
+            .and_then(Value::as_array)
+            .ok_or("web document routes must be an array")?;
+        let route_names: Vec<&str> = routes
+            .iter()
+            .map(|route| route.as_str())
+            .collect::<Option<Vec<_>>>()
+            .ok_or("web document routes must be strings")?;
+        let unique: std::collections::HashSet<&str> = route_names.iter().copied().collect();
+        if route_names.is_empty() || unique.len() != route_names.len() {
+            return Err("web document routes must be non-empty and unique");
+        }
+        let extension = route_names
+            .iter()
+            .all(|route| matches!(*route, "plugins" | "plugin"));
+        if extension {
+            if object.contains_key("start") {
+                return Err("an extension center document must not declare start");
+            }
+        } else {
+            if !route_names.iter().all(|route| {
+                matches!(
+                    *route,
+                    "home" | "library" | "show" | "watch" | "reels" | "settings"
+                )
+            }) {
+                return Err("web document declares an unknown route");
+            }
+            let start = object
+                .get("start")
+                .and_then(Value::as_str)
+                .ok_or("main web document start must be a string")?;
+            if !matches!(start, "home" | "library" | "reels") || !route_names.contains(&start) {
+                return Err("web document start must be home/library/reels in its routes");
+            }
+        }
+        if let Some(pages) = object.get("pages") {
+            let pages = pages
+                .as_object()
+                .ok_or("web document pages must be an object")?;
+            if pages.is_empty() {
+                return Err("web document pages must not be empty");
+            }
+            fn valid_sections(value: &Value, allowed: &[&str]) -> bool {
+                let Some(items) = value.as_array() else {
+                    return false;
+                };
+                if items.is_empty() {
+                    return false;
+                }
+                let mut seen = std::collections::HashSet::new();
+                items.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|section| allowed.contains(&section) && seen.insert(section))
+                })
+            }
+            for (name, page) in pages {
+                let allowed_page = if extension {
+                    name == "plugins"
+                } else {
+                    matches!(
+                        name.as_str(),
+                        "home" | "library" | "reels" | "settings" | "show" | "watch"
+                    )
+                };
+                if !allowed_page || !route_names.contains(&name.as_str()) {
+                    return Err("web document declares an unknown page");
+                }
+                let page = page.as_object().ok_or("web page must be an object")?;
+                let allowed_sections = match name.as_str() {
+                    "home" => &["continue", "shows", "newest", "reels"][..],
+                    "library" => &["header", "filters", "results"][..],
+                    "reels" => &["feed", "navigation"][..],
+                    "settings" => &["playback", "appearance", "shortcuts", "account", "about"][..],
+                    "show" => &["details", "episodes"][..],
+                    "watch" => &["player", "meta", "rail"][..],
+                    "plugins" => &["installed", "trust", "experiences", "collections"][..],
+                    _ => return Err("web document declares an unknown page"),
+                };
+                let expected_fields: &[&str] = if name == "home" {
+                    &["sections", "desktopSections"]
+                } else {
+                    &["sections"]
+                };
+                if page.len() != expected_fields.len()
+                    || !expected_fields
+                        .iter()
+                        .all(|field| page.contains_key(*field))
+                {
+                    return Err("web page declares unexpected or missing fields");
+                }
+                let Some(sections) = page.get("sections") else {
+                    return Err("web page is missing sections");
+                };
+                if !valid_sections(sections, allowed_sections) {
+                    return Err("web page sections are invalid");
+                }
+                let section_names: Vec<&str> = sections
+                    .as_array()
+                    .map(|items| items.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if name == "watch" && !section_names.contains(&"player") {
+                    return Err("a watch page must keep its player section");
+                }
+                if name == "reels" && !section_names.contains(&"feed") {
+                    return Err("a reels page must keep its feed section");
+                }
+                if name == "home" {
+                    let Some(desktop) = page.get("desktopSections") else {
+                        return Err("a home page must declare desktopSections");
+                    };
+                    if !valid_sections(desktop, &["spotlight", "continue", "recent"]) {
+                        return Err("web page desktopSections are invalid");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One manifest-listed member of a declarative component of a published
