@@ -948,7 +948,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localreel-account"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "argon2",
  "localreel-business-contract",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-api"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "axum",
  "base64",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-business-contract"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-kernel",
  "serde",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-business-plugin"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "axum",
  "fs4",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-capabilities"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-experience",
  "serde",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-db"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-foundation",
  "rusqlite",
@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-empty-host"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-runtime",
  "tempfile",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-experience"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "serde",
  "serde_json",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-format"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "serde",
  "serde_json",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-foundation"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-history"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-business-contract",
  "localreel-kernel",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-host-manage"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "clap",
  "localreel-db",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-jobs"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-kernel"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-lifecycle"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "clap",
  "localreel-update",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "argon2",
  "fs4",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-18c-harness"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-contract"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-format",
  "serde",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-harness"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-library"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-playback"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "serde",
  "serde_json",
@@ -1271,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-processing"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-media-scanner"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-db",
  "localreel-foundation",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-package"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "ed25519-dalek",
  "localreel-experience",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-plugin"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-plugin-sdk"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "base64",
  "localreel-media-contract",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-plugin-webdav"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "base64",
  "httpdate",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-resource-bridge"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-kernel",
  "localreel-runtime",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-resource-std"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-runtime",
  "tempfile",
@@ -1381,14 +1381,14 @@ dependencies = [
 
 [[package]]
 name = "localreel-runtime"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "kernway",
 ]
 
 [[package]]
 name = "localreel-server"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "anyhow",
  "axum",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-share"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-business-contract",
  "localreel-kernel",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-storage-local"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-foundation",
  "serde",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-update"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "localreel-user-state"
-version = "0.5.34"
+version = "0.5.35"
 dependencies = [
  "localreel-business-contract",
  "localreel-kernel",

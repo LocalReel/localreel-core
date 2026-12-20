@@ -78,6 +78,8 @@ pub struct Config {
     /// Where this configuration was read from, when it came from a file. The
     /// console writes switches back here so a change survives a restart.
     pub config_path: Option<PathBuf>,
+    /// First-run save destination, distinct from a file actually loaded.
+    pub initial_config_path: Option<PathBuf>,
     /// Origins accepted from a remote browser, on top of the one derived from
     /// its own `Host`. Only meaningful together with `allow_remote`.
     pub allowed_origins: Vec<String>,
@@ -313,6 +315,7 @@ impl Default for Config {
             web_dir: None,
             allow_remote: false,
             config_path: None,
+            initial_config_path: None,
             allowed_origins: Vec::new(),
             data_dir: data_dir.clone(),
             jobs: JobsConfig {
@@ -420,6 +423,13 @@ impl Config {
 
         config.resolve_paths(source_path.as_deref());
         config.config_path = source_path.clone();
+        if source_path.is_none() {
+            config.initial_config_path = Some(
+                dirs.map(|dirs| dirs.config)
+                    .unwrap_or(platform_data)
+                    .join("localreel.toml"),
+            );
+        }
         config.validate()?;
         Ok((config, source_path))
     }
@@ -1527,7 +1537,7 @@ fn default_worker_count() -> usize {
         .unwrap_or(2)
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }

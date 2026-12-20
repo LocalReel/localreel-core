@@ -581,7 +581,7 @@ async fn admin_audit(
 /// rather than pretends.
 async fn admin_config(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let config = &state.config;
-    let loopback = matches!(config.host.as_str(), "127.0.0.1" | "::1" | "localhost");
+    let loopback = localreel_kernel::config::is_loopback_host(&config.host);
     Json(serde_json::json!({
         "host": config.host,
         "port": config.port,
@@ -609,24 +609,36 @@ async fn admin_config(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
         // Best effort: the address another device on the same network would
         // use. None when there is no route out, which is a normal answer for a
         // machine that is offline.
-        "lan_address": lan_address(config.port),
+        "lan_address": lan_address(config),
         "config_file": config.config_path.as_ref().map(|path| path.to_string_lossy()),
     }))
 }
 
 /// The address a phone on the same network would dial.
 ///
-/// Connecting a UDP socket sends nothing; it only asks the routing table which
-/// interface would be used, which is the address that actually works.
-fn lan_address(port: u16) -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.168.0.1:9").ok()?;
-    let address = socket.local_addr().ok()?;
-    let ip = address.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
+/// A wildcard listener needs a routing hint. UDP connect sends no data.
+/// An explicit bind must never advertise another interface.
+fn lan_address(config: &localreel_kernel::config::Config) -> Option<String> {
+    use std::net::{IpAddr, SocketAddr, UdpSocket};
+    if !config.allow_remote || !config.auth.require_sign_in {
         return None;
     }
-    Some(format!("{ip}:{port}"))
+    let host = config.host.trim_matches(['[', ']']);
+    let mut ip = host.parse::<IpAddr>().ok()?;
+    if ip.is_unspecified() {
+        let (bind, route) = if ip.is_ipv4() {
+            ("0.0.0.0:0", "192.168.0.1:9")
+        } else {
+            ("[::]:0", "[2001:db8::1]:9")
+        };
+        let socket = UdpSocket::bind(bind).ok()?;
+        socket.connect(route).ok()?;
+        ip = socket.local_addr().ok()?.ip();
+    }
+    if ip.to_canonical().is_loopback() || ip.to_canonical().is_unspecified() || ip.is_multicast() {
+        return None;
+    }
+    Some(SocketAddr::new(ip, config.port).to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -645,13 +657,6 @@ async fn patch_admin_config(
     Extension(current): Extension<CurrentUser>,
     Json(body): Json<AdminConfigPatch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let Some(path) = state.config.config_path.clone() else {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "no_config_file",
-            "this server was started without a configuration file, so there is nowhere to save this",
-        ));
-    };
     if body.allow_remote.is_none() && body.require_sign_in.is_none() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -661,22 +666,51 @@ async fn patch_admin_config(
     }
     // Withdrawing the session requirement while the port is open to the
     // network would make every device on it an administrator.
-    if body.require_sign_in == Some(false) && state.config.allow_remote {
+    if body.require_sign_in == Some(false)
+        && (state.config.allow_remote || body.allow_remote == Some(true))
+    {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "sign_in_required",
             "sign-in cannot be turned off while the server accepts LAN requests",
         ));
     }
+    if body.allow_remote == Some(true) && state.accounts.setup_required()? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "owner_required",
+            "Set an owner password before enabling network access.",
+        ));
+    }
+    let path = if let Some(path) = &state.config.config_path {
+        path
+    } else {
+        // Only an explicit, validated admin edit may create the first file.
+        // Never take over a file that appeared after startup.
+        let path = state
+            .config
+            .initial_config_path
+            .as_ref()
+            .ok_or_else(|| ApiError::conflict("No configuration directory available."))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(localreel_kernel::error::KernelError::from)?;
+        }
+        std::fs::File::create_new(path).map_err(|_| {
+            ApiError::conflict(
+                "Cannot create settings. Check write access or restart to load existing settings.",
+            )
+        })?;
+        path
+    };
     // Turning LAN access on moves the listener beyond loopback and opens the
     // library to the network, so the writer moves the host and turns sign-in on
     // in the same edit: asking the operator to set that up in a second step
     // produced a card that failed to save for a reason it never showed.
     if let Some(allow_remote) = body.allow_remote {
-        localreel_kernel::config::set_remote_access(&path, allow_remote)?;
+        localreel_kernel::config::set_remote_access(path, allow_remote)?;
     }
     if let Some(require_sign_in) = body.require_sign_in {
-        localreel_kernel::config::set_require_sign_in(&path, require_sign_in)?;
+        localreel_kernel::config::set_require_sign_in(path, require_sign_in)?;
     }
     // What the file now says, which is not always what was asked for.
     let sign_in_written = if body.allow_remote == Some(true) {
@@ -5022,11 +5056,15 @@ async fn create_pairing(
         .accounts
         .get_user(body.user_id.unwrap_or(current.user.id))?
         .ok_or_else(|| ApiError::not_found("account"))?;
+    let endpoint = lan_address(&state.config).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "pairing_unavailable",
+            "No LAN address is available. Check network access and restart LocalReel.",
+        )
+    })?;
+    let address = format!("http://{endpoint}");
     let minted = state.pairings.mint(target.id, &target.username, now_secs());
-    // `lan_address` reports host and port; a phone needs a scheme to use it.
-    let address = lan_address(state.config.port)
-        .map(|address| format!("http://{address}"))
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.config.port));
     let url = format!(
         "localreel://pair?u={}&c={}",
         percent_encode(&address),
@@ -7854,6 +7892,91 @@ mod tests {
         assert_eq!(status["needs_owner"], true);
     }
 
+    #[tokio::test]
+    async fn loopback_pairing_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_without_sign_in(dir.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/pairing")
+                    .header("host", "127.0.0.1:3001")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn pairing_address_respects_the_bound_interface() {
+        let mut config = Config {
+            host: "192.0.2.7".into(),
+            ..Config::default()
+        };
+        assert_eq!(super::lan_address(&config), None);
+        config.allow_remote = true;
+        config.auth.require_sign_in = true;
+        config.port = 3210;
+        assert_eq!(
+            super::lan_address(&config).as_deref(),
+            Some("192.0.2.7:3210")
+        );
+        config.host = "[2001:db8::7]".into();
+        assert_eq!(
+            super::lan_address(&config).as_deref(),
+            Some("[2001:db8::7]:3210")
+        );
+        config.host = "127.0.0.2".into();
+        assert_eq!(super::lan_address(&config), None);
+    }
+
+    #[tokio::test]
+    async fn first_network_edit_requires_owner_and_never_overwrites_an_unloaded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile/localreel.toml");
+        let mut state = state_without_sign_in(dir.path());
+        Arc::get_mut(&mut state).unwrap().config.initial_config_path = Some(path.clone());
+        let app = router(state.clone());
+        let edit = |body: &'static str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/admin/config")
+                    .header("host", "127.0.0.1:3001")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let enable = r#"{"allow_remote":true}"#;
+        assert_eq!(edit(enable).await.unwrap().status(), StatusCode::CONFLICT);
+        state
+            .accounts
+            .setup_owner("owner", "correct horse")
+            .unwrap();
+        assert_eq!(
+            edit(r#"{"allow_remote":true,"require_sign_in":false}"#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(!path.exists());
+        assert_eq!(edit(enable).await.unwrap().status(), StatusCode::OK);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("allow_remote = true") && text.contains("require_sign_in = true"));
+        assert_eq!(
+            edit(r#"{"allow_remote":false}"#).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(super::lan_address(&state.config), None);
+    }
+
     /// The two switches are not independent: LAN access without a session would
     /// hand the library and the console to anyone on the network, so one
     /// request has to do all three things: move the listener, open the guard and
@@ -7869,6 +7992,10 @@ mod tests {
             .expect("a fresh state has no other owners")
             .config
             .config_path = Some(config_file.clone());
+        state
+            .accounts
+            .setup_owner("owner", "correct horse")
+            .unwrap();
         let app = router(state);
 
         let response = app
